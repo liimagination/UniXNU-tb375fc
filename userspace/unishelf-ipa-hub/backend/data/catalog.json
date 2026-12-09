@@ -1,0 +1,281 @@
+{
+  "schemaVersion": 1,
+  "sourceName": "UniShelf",
+  "sourceSubtitle": "Self-Hosted IPA Hub · 本地自托管应用库",
+  "sourceDescription": "100% 本地/局域网自托管 IPA 目录，仅用于管理您自己的开源、企业内测与自签名 iPadOS 应用。",
+  "identifier": "dev.unishelf.local",
+  "iconURL": "/assets/icons/unishelf.png",
+  "tintColor": "#4F46E5",
+  "featured": [
+    {
+      "id": "feat-notecraft",
+      "bundleIdentifier": "org.unishelf.demo.notecraft",
+      "eyebrow": "编辑精选 · DEMO",
+      "headline": "NoteCraft 2.4",
+      "tagline": "本地离线 Markdown 与无限画布，演示多版本归档与 SHA-256 校验。",
+      "gradientStartHex": "#312E81",
+      "gradientEndHex": "#0D9488"
+    },
+    {
+      "id": "feat-packetlens",
+      "bundleIdentifier": "org.unishelf.demo.packetlens",
+      "eyebrow": "开发者工具 · DEMO",
+      "headline": "PacketLens",
+      "tagline": "专为局域网自托管环境打造的 HTTP Range 与 DNS 诊断面板。",
+      "gradientStartHex": "#0F766E",
+      "gradientEndHex": "#0284C7"
+    },
+    {
+      "id": "feat-pixelforge",
+      "bundleIdentifier": "org.unishelf.demo.pixelforge",
+      "eyebrow": "创意工坊 · DEMO",
+      "headline": "PixelForge 3",
+      "tagline": "矢量网格与像素精灵工坊，支持多分辨率图标快速导出。",
+      "gradientStartHex": "#5B21B6",
+      "gradientEndHex": "#DB2777"
+    }
+  ],
+  "categories": [
+    {
+      "id": "productivity",
+      "name": "效率工具",
+      "englishName": "Productivity",
+      "symbol": "doc.text.fill",
+      "colorHex": "#4F46E5"
+    },
+    {
+      "id": "developer",
+      "name": "开发工具",
+      "englishName": "Developer",
+      "symbol": "terminal.fill",
+      "colorHex": "#0D9488"
+    },
+    {
+      "id": "graphics",
+      "name": "图形设计",
+      "englishName": "Graphics & Design",
+      "symbol": "paintbrush.pointed.fill",
+      "colorHex": "#7C3AED"
+    },
+    {
+      "id": "utilities",
+      "name": "实用工具",
+      "englishName": "Utilities",
+      "symbol": "wrench.and.screwdriver.fill",
+      "colorHex": "#0284C7"
+    }
+  ],
+  "apps": [
+    {
+      "bundleIdentifier": "org.unishelf.demo.notecraft",
+      "name": "NoteCraft",
+      "subtitle": "本地 Markdown 与无限画布笔记（示例）",
+      "developerName": "UniShelf Open Demo",
+      "category": "productivity",
+      "version": "2.4.1",
+      "build": "241",
+      "releaseDate": "2026-11-28T09:30:00Z",
+      "sizeBytes": 1487,
+      "sha256": "82feec3a5f005687cdd21d361e0ad82c59cf6bcee3983136c34d1576910f2ea7",
+      "minOSVersion": "16.0",
+      "iconURL": "/assets/icons/notecraft.png",
+      "bannerColorHex": "#4F46E5",
+      "bannerAccentHex": "#0D9488",
+      "screenshots": [
+        "/assets/screenshots/notecraft-1.png",
+        "/assets/screenshots/notecraft-2.png"
+      ],
+      "localizedDescription": "【示例开源条目 · Demo Package】NoteCraft 是一款面向 iPadOS 的轻量本地 Markdown 与双向链接笔记本示例，支持分屏编辑、离线全文索引与局域网同步演示。\n\n注意：随仓库附带的 .ipa 为轻量占位示例包，用于端到端测试目录浏览、HTTP Range 断点续传、SHA-256 校验与 OTA manifest.plist 生成。请使用 `ingest_ipa.py` 导入您自己的自签名或开源 .ipa。",
+      "versions": [
+        {
+          "version": "2.4.1",
+          "build": "241",
+          "date": "2026-11-28T09:30:00Z",
+          "localizedDescription": "优化 iPadOS 分屏键盘快捷键；修复大文档表格渲染偏移；新增本地导出 ZIP 归档。",
+          "sizeBytes": 1487,
+          "sha256": "82feec3a5f005687cdd21d361e0ad82c59cf6bcee3983136c34d1576910f2ea7",
+          "minOSVersion": "16.0",
+          "downloadURL": "/packages/org.unishelf.demo.notecraft-2.4.1.ipa",
+          "installManifestURL": "/manifest/org.unishelf.demo.notecraft/2.4.1.plist"
+        },
+        {
+          "version": "2.3.0",
+          "build": "230",
+          "date": "2026-10-14T15:00:00Z",
+          "localizedDescription": "新增 LaTeX 公式实时预览与暗色模式 Indigo 主题配色。",
+          "sizeBytes": 1487,
+          "sha256": "038b4dd3e3f98655dab57ffad99975ed3b0e73a5a10662e142a72be179b0021f",
+          "minOSVersion": "16.0",
+          "downloadURL": "/packages/org.unishelf.demo.notecraft-2.3.0.ipa",
+          "installManifestURL": "/manifest/org.unishelf.demo.notecraft/2.3.0.plist"
+        },
+        {
+          "version": "2.1.2",
+          "build": "212",
+          "date": "2026-08-22T11:20:00Z",
+          "localizedDescription": "改进双向链接索引速度与 Pencil 手写批注响应。",
+          "sizeBytes": 1487,
+          "sha256": "8d6d34e9fe67b6f97f6c9e2a3d168919d126411f3cb6d5a5ec44e6b8b0b03bac",
+          "minOSVersion": "15.0",
+          "downloadURL": "/packages/org.unishelf.demo.notecraft-2.1.2.ipa",
+          "installManifestURL": "/manifest/org.unishelf.demo.notecraft/2.1.2.plist"
+        }
+      ],
+      "downloadURL": "/packages/org.unishelf.demo.notecraft-2.4.1.ipa",
+      "installManifestURL": "/manifest/org.unishelf.demo.notecraft/2.4.1.plist",
+      "license": "MIT",
+      "homepageURL": "https://example.org/unishelf-demos/notecraft",
+      "isDemo": true
+    },
+    {
+      "bundleIdentifier": "org.unishelf.demo.packetlens",
+      "name": "PacketLens",
+      "subtitle": "局域网 HTTP / DNS 诊断与调试面板（示例）",
+      "developerName": "UniShelf Open Demo",
+      "category": "developer",
+      "version": "1.8.0",
+      "build": "180",
+      "releaseDate": "2026-12-01T14:15:00Z",
+      "sizeBytes": 1511,
+      "sha256": "eabc4fd184e40ad72ed6cb49a78adcaeef4f7771bf31aebfa25f57ce851d8312",
+      "minOSVersion": "17.0",
+      "iconURL": "/assets/icons/packetlens.png",
+      "bannerColorHex": "#0F766E",
+      "bannerAccentHex": "#0284C7",
+      "screenshots": [
+        "/assets/screenshots/packetlens-1.png",
+        "/assets/screenshots/packetlens-2.png"
+      ],
+      "localizedDescription": "【示例开源条目 · Demo Package】PacketLens 演示如何在 UniShelf 中分发自研开发工具。提供局域网服务可达性检查、HTTP 响应头与 TLS 证书链查看、mDNS 发现等功能介绍。\n\n附带的 .ipa 为轻量测试包，可通过 `ingest_ipa.py` 替换为实际构建产物。",
+      "versions": [
+        {
+          "version": "1.8.0",
+          "build": "180",
+          "date": "2026-12-01T14:15:00Z",
+          "localizedDescription": "新增 Range 断点续传吞吐基准面板与 JSON Schema 格式化视图。",
+          "sizeBytes": 1511,
+          "sha256": "eabc4fd184e40ad72ed6cb49a78adcaeef4f7771bf31aebfa25f57ce851d8312",
+          "minOSVersion": "17.0",
+          "downloadURL": "/packages/org.unishelf.demo.packetlens-1.8.0.ipa",
+          "installManifestURL": "/manifest/org.unishelf.demo.packetlens/1.8.0.plist"
+        },
+        {
+          "version": "1.7.4",
+          "build": "174",
+          "date": "2026-09-30T08:45:00Z",
+          "localizedDescription": "修复 IPv6 链路本地地址显示问题；降低后台轮询功耗。",
+          "sizeBytes": 1511,
+          "sha256": "a74510e1b930113e6a42e0e4d4ef0313d8099f6d787dee37003722f803797559",
+          "minOSVersion": "16.0",
+          "downloadURL": "/packages/org.unishelf.demo.packetlens-1.7.4.ipa",
+          "installManifestURL": "/manifest/org.unishelf.demo.packetlens/1.7.4.plist"
+        }
+      ],
+      "downloadURL": "/packages/org.unishelf.demo.packetlens-1.8.0.ipa",
+      "installManifestURL": "/manifest/org.unishelf.demo.packetlens/1.8.0.plist",
+      "license": "Apache-2.0",
+      "homepageURL": "https://example.org/unishelf-demos/packetlens",
+      "isDemo": true
+    },
+    {
+      "bundleIdentifier": "org.unishelf.demo.pixelforge",
+      "name": "PixelForge",
+      "subtitle": "矢量网格、图标与像素精灵工坊（示例）",
+      "developerName": "UniShelf Open Demo",
+      "category": "graphics",
+      "version": "3.1.2",
+      "build": "312",
+      "releaseDate": "2026-11-19T18:00:00Z",
+      "sizeBytes": 1505,
+      "sha256": "ec27be63ab41ff8c2f0f946dfb15692d5d98a395883b9103ead41e295f9a8bab",
+      "minOSVersion": "17.0",
+      "iconURL": "/assets/icons/pixelforge.png",
+      "bannerColorHex": "#6D28D9",
+      "bannerAccentHex": "#EC4899",
+      "screenshots": [
+        "/assets/screenshots/pixelforge-1.png",
+        "/assets/screenshots/pixelforge-2.png"
+      ],
+      "localizedDescription": "【示例开源条目 · Demo Package】PixelForge 是一款面向独立开发者的图标与像素素材工坊示例，支持多分辨率 Asset Catalog 导出、对称绘制网格与 sRGB/Display P3 色板。\n\n附带的 .ipa 为轻量测试包，用于演示 UniShelf 下载校验与多版本回滚切换。",
+      "versions": [
+        {
+          "version": "3.1.2",
+          "build": "312",
+          "date": "2026-11-19T18:00:00Z",
+          "localizedDescription": "新增 SVG 路径精简导出；支持自定义圆角矩形蒙版预览。",
+          "sizeBytes": 1505,
+          "sha256": "ec27be63ab41ff8c2f0f946dfb15692d5d98a395883b9103ead41e295f9a8bab",
+          "minOSVersion": "17.0",
+          "downloadURL": "/packages/org.unishelf.demo.pixelforge-3.1.2.ipa",
+          "installManifestURL": "/manifest/org.unishelf.demo.pixelforge/3.1.2.plist"
+        },
+        {
+          "version": "3.0.0",
+          "build": "300",
+          "date": "2026-09-05T10:10:00Z",
+          "localizedDescription": "全新 Metal 加速画布与 iPadOS 侧边栏工作区布局。",
+          "sizeBytes": 1505,
+          "sha256": "0b3369cbb66df55b9a3421e4582ec858fcdddeac73c0bbbaa5704ca89eee77c1",
+          "minOSVersion": "16.0",
+          "downloadURL": "/packages/org.unishelf.demo.pixelforge-3.0.0.ipa",
+          "installManifestURL": "/manifest/org.unishelf.demo.pixelforge/3.0.0.plist"
+        }
+      ],
+      "downloadURL": "/packages/org.unishelf.demo.pixelforge-3.1.2.ipa",
+      "installManifestURL": "/manifest/org.unishelf.demo.pixelforge/3.1.2.plist",
+      "license": "GPL-3.0",
+      "homepageURL": "https://example.org/unishelf-demos/pixelforge",
+      "isDemo": true
+    },
+    {
+      "bundleIdentifier": "org.unishelf.demo.wavepad",
+      "name": "WavePad",
+      "subtitle": "科学计算器与信号波形绘图纸（示例）",
+      "developerName": "UniShelf Open Demo",
+      "category": "utilities",
+      "version": "1.5.3",
+      "build": "153",
+      "releaseDate": "2026-11-08T12:00:00Z",
+      "sizeBytes": 1485,
+      "sha256": "185ded5ab5a45c6cba3939617891a944a360ac5b290d2d32e8c2ae9c8ce2c46b",
+      "minOSVersion": "16.0",
+      "iconURL": "/assets/icons/wavepad.png",
+      "bannerColorHex": "#0369A1",
+      "bannerAccentHex": "#14B8A6",
+      "screenshots": [
+        "/assets/screenshots/wavepad-1.png",
+        "/assets/screenshots/wavepad-2.png"
+      ],
+      "localizedDescription": "【示例开源条目 · Demo Package】WavePad 面向工程与科研场景的本地离线计算器示例，提供 FFT 频谱对比、单位换算表与 CSV 数据快速绘图。\n\n附带的 .ipa 为轻量测试包，不包含任何专有二进制或联网账号功能。",
+      "versions": [
+        {
+          "version": "1.5.3",
+          "build": "153",
+          "date": "2026-11-08T12:00:00Z",
+          "localizedDescription": "新增复数矩阵求解器与双指缩放坐标轴吸附。",
+          "sizeBytes": 1485,
+          "sha256": "185ded5ab5a45c6cba3939617891a944a360ac5b290d2d32e8c2ae9c8ce2c46b",
+          "minOSVersion": "16.0",
+          "downloadURL": "/packages/org.unishelf.demo.wavepad-1.5.3.ipa",
+          "installManifestURL": "/manifest/org.unishelf.demo.wavepad/1.5.3.plist"
+        },
+        {
+          "version": "1.4.0",
+          "build": "140",
+          "date": "2026-07-18T16:40:00Z",
+          "localizedDescription": "新增 CSV 拖放导入与 PNG 高清图表导出。",
+          "sizeBytes": 1485,
+          "sha256": "0b60f429d6df76ab3fe9623edcf7798c85a9a0bc0abc413157edbd2adbb61de0",
+          "minOSVersion": "15.0",
+          "downloadURL": "/packages/org.unishelf.demo.wavepad-1.4.0.ipa",
+          "installManifestURL": "/manifest/org.unishelf.demo.wavepad/1.4.0.plist"
+        }
+      ],
+      "downloadURL": "/packages/org.unishelf.demo.wavepad-1.5.3.ipa",
+      "installManifestURL": "/manifest/org.unishelf.demo.wavepad/1.5.3.plist",
+      "license": "BSD-3-Clause",
+      "homepageURL": "https://example.org/unishelf-demos/wavepad",
+      "isDemo": true
+    }
+  ]
+}

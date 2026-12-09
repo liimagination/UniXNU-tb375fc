@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    "schema/rust",
+    "rust/metal-plan",
+    "rust/backend-xnu-mali",
+    "rust/native-metal-mali-ffi",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"

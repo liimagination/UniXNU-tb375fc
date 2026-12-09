@@ -1,0 +1,45 @@
+name: UniShelf
+options:
+  bundleIdPrefix: dev.unishelf
+  deploymentTarget:
+    iOS: "18.0"
+  xcodeVersion: "16.0"
+  defaultConfig: Release
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    SUPPORTS_MACCATALYST: "NO"
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: "-"
+    OTHER_CODE_SIGN_FLAGS: "--pagesize 4096"
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+
+targets:
+  UniShelf:
+    type: application
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: Sources
+      - path: Resources/Assets.xcassets
+    info:
+      path: Info.plist
+    entitlements:
+      path: Entitlements.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.unishelf.hub
+        PRODUCT_NAME: UniShelf
+        INFOPLIST_FILE: Info.plist
+        CODE_SIGN_ENTITLEMENTS: Entitlements.plist
+        ARCHS: arm64e
+        VALID_ARCHS: "arm64 arm64e"
+        ENABLE_BITCODE: "NO"
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"

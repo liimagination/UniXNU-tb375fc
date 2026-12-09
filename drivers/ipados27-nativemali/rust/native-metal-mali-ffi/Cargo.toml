@@ -1,0 +1,18 @@
+[package]
+name = "native-metal-mali-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Coarse-grained C FFI staticlib bridging ObjC++ NativeMaliMetalV2 to Rust metal-plan + backend-xnu-mali + C csf-mali-v11"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[features]
+default = []
+host-mock = []
+
+[dependencies]
+native-metal-schema = { path = "../../schema/rust" }
+metal-plan = { path = "../metal-plan" }
+backend-xnu-mali = { path = "../backend-xnu-mali" }
