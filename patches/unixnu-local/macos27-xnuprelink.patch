@@ -1,0 +1,17 @@
+diff --git a/fileset_segmented.py b/fileset_segmented.py
+index 00ae54b..ed34b5d 100644
+--- a/fileset_segmented.py
++++ b/fileset_segmented.py
+@@ -293,6 +293,12 @@ class SegmentedEmit(Emit):
+         # corecrypto authenticates the relocated __text bytes in a fileset.
+         code = next(s for s in self.native.sections if s['segment'] == '__TEXT_EXEC' and s['name'] == '__text')
+         seals = [s for s in self.native.sections if s['name'] == '__fips_hmacs']
++        if not seals and 'com.apple.kec.corecrypto' in self.report.get('component_hmacs', {}):
++            # A prelinked provider has its own checked and resealed HMAC.
++            # The native kernel carries no source provider in this mode.
++            if b'_source_corecrypto14_bootstrap\0' not in self.native.data:
++                self.report['corecrypto_provider'] = 'com.apple.kec.corecrypto'
++                return
+         if len(seals) != 1 or seals[0]['size'] != 32:
+             raise ValueError('Expected one 32-byte corecrypto HMAC field')
+         code_at = self.layout.translate(code['va']) - self.cache.base

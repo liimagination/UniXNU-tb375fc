@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// Clean squircle app icon with remote `AsyncImage` loading and crisp indigo/teal SF Symbol fallback.
 struct AppIconView: View {
@@ -13,8 +14,13 @@ struct AppIconView: View {
         let radius = size * UniShelfTheme.iconCornerRatio
         ZStack(alignment: .bottomTrailing) {
             Group {
-                if let url = URL(string: iconURL), !iconURL.isEmpty,
-                   let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+                if let url = URL(string: iconURL), !iconURL.isEmpty, url.isFileURL,
+                   let uiImage = UIImage(contentsOfFile: url.path) {
+                    Image(uiImage: uiImage)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                } else if let url = URL(string: iconURL), !iconURL.isEmpty,
+                          let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
                     AsyncImage(url: url, transaction: Transaction(animation: .easeInOut(duration: 0.2))) { phase in
                         switch phase {
                         case .success(let image):

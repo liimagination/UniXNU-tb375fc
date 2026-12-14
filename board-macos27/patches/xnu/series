@@ -1,0 +1,4 @@
+# Board patch paths, one per line in application order.
+# MT6897-specific kernel patches would be listed here; none are implemented yet.
+macos-firstboot-link.patch
+native-amfi-stack-granule.patch

@@ -1,0 +1,57 @@
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1606,11 +1606,6 @@
+ void
+ exit(proc_t p, struct exit_args *uap, int *retval)
+ {
+-	/* exit-trace (BootUiTraceProbe.c, the board's): the user frames of a listed process's exit(), with the cache slide. */
+-	extern void native_exit_trace(int pid, const char *name, int status) __attribute__((weak_import));
+-	if (native_exit_trace) {
+-		native_exit_trace(proc_getpid(p), p->p_comm, (int)uap->rval);
+-	}
+ 	p->p_xhighbits = ((uint32_t)(uap->rval) & 0xFF000000) >> 24;
+ 	exit1(p, W_EXITCODE((uint32_t)uap->rval, 0), retval);
+ 
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -5390,7 +5390,7 @@
+ 	return error;
+ }
+ 
+-#if XNU_TARGET_OS_OSX   /* owner root globals: bsd_init (XNU_OWNER_ROOT_TRUST is passed to bsd_init.o only) */
++#if XNU_TARGET_OS_OSX && defined(XNU_TB375FC_OWNER_ROOT_AUDIT) && XNU_TB375FC_OWNER_ROOT_AUDIT
+ /*
+  * An authenticated open (openat_authenticated_np, kernelmanagerd realizing a driver extension, among others) asks the file system to
+  * prove the file comes from a sealed volume (FSIOC_AUTH_FS); APFS answers EAUTH for the owner-verified root, which has no Apple seal.
+@@ -5445,7 +5445,7 @@
+ 
+ 	int error = openat_dprotected_internal(vfs_context_current(), uap->path, uap->flags, uap->mode,
+ 	    uap->class, uap->dpflags, uap->fd, uap->authfd, UIO_USERSPACE, retval);
+-#if XNU_TARGET_OS_OSX   /* owner root globals: bsd_init (XNU_OWNER_ROOT_TRUST is passed to bsd_init.o only) */
++#if XNU_TARGET_OS_OSX && defined(XNU_TB375FC_OWNER_ROOT_AUDIT) && XNU_TB375FC_OWNER_ROOT_AUDIT
+ 	if (error == EAUTH && (uap->dpflags & O_DP_AUTHENTICATE)) {
+ 		error = native_owner_root_authenticated_open(uap, retval);
+ 	}
+diff --git a/libkern/c++/OSKext.cpp b/libkern/c++/OSKext.cpp
+--- a/libkern/c++/OSKext.cpp
++++ b/libkern/c++/OSKext.cpp
+@@ -81,7 +81,7 @@
+ #if CONFIG_MACF
+ extern "C" int mac_late;
+ #endif
+-#if defined(XNU_SOURCE_CORECRYPTO14)
++#if defined(XNU_SOURCE_CORECRYPTO14) && !defined(XNU_PRELINKED_CRYPTO_BOOTSTRAP)
+ extern "C" kmod_info_t *source_corecrypto14_original(void);
+ extern "C" kern_return_t source_corecrypto14_start_once(kmod_info_t *module, void *data);
+ #endif
+@@ -8513,7 +8513,7 @@
+ 	OSKextLogKextInfo(this, kmod_info->address, kmod_info->size, firehose_tracepoint_code_load);
+ 	result = OSRuntimeInitializeCPP(this);
+ 	if (result == KERN_SUCCESS) {
+-#if defined(XNU_SOURCE_CORECRYPTO14)
++#if defined(XNU_SOURCE_CORECRYPTO14) && !defined(XNU_PRELINKED_CRYPTO_BOOTSTRAP)
+ 		if (kmod_info == source_corecrypto14_original()) {
+ 			/* The kernel already started the original corecrypto; share that one result. */
+ 			result = source_corecrypto14_start_once(kmod_info, kmodStartData);

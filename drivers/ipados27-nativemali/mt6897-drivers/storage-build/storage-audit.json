@@ -1,0 +1,27 @@
+{
+  "archive": "/Users/imagination/Documents/Unixnu/local-artifacts/ipados27-bringup/m2d-root/storage-build/libTb375fcIpadosStorage.a",
+  "archive_bytes": 1036920,
+  "ufs_slot16_repaired": false,
+  "ramblock_slot16_repaired": false,
+  "pac_mismatches": 0,
+  "write_safe_zone_lba": [
+    16350000,
+    33128000
+  ],
+  "bti_bindings": {
+    "__ZN20IOBlockStorageDevice11requestIdleEv": "0xfffffe000a409c1c",
+    "__ZN20IOBlockStorageDevice13doSetPriorityEP26IOBlockStorageDeviceExtentjh": "0xfffffe000a409c3c",
+    "__ZN20IOBlockStorageDevice13setPropertiesEP8OSObject": "0xfffffe000a409aac",
+    "__ZN20IOBlockStorageDevice20doGetProvisionStatusEyyPjP35IOBlockStorageProvisionDeviceExtenty": "0xfffffe000a409c90",
+    "__ZN20IOBlockStorageDevice4initEP12OSDictionary": "0xfffffe000a40991c",
+    "__ZN20IOBlockStorageDevice7doUnmapEP26IOBlockStorageDeviceExtentjj": "0xfffffe000a409c2c",
+    "__ZN20IOBlockStorageDeviceC2EPK11OSMetaClass": "0xfffffe000a409848",
+    "__ZN20IOBlockStorageDeviceD2Ev": "0xfffffe000a409880",
+    "__ZNK20IOBlockStorageDevice11getPropertyEPK8OSSymbol": "0xfffffe000a4099b0",
+    "__unixnu_IOBlockStorageDevice_slot_171": "0xfffffe000a409c4c",
+    "__unixnu_IOBlockStorageDevice_slot_182": "0xfffffe000a409bfc",
+    "__unixnu_IOBlockStorageDevice_slot_183": "0xfffffe000a409c0c",
+    "__unixnu_IOBlockStorageDevice_slot_188": "0xfffffe000a409c5c",
+    "__unixnu_IOBlockStorageDevice_slot_7": "0xfffffe000a409888"
+  }
+}

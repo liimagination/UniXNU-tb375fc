@@ -31,6 +31,7 @@ extern "C" {
 int tb375fc_connsys_get_bt_windows(uintptr_t *connsys_va_out, uintptr_t *emi_va_out, bool *conninfra_up_out);
 int tb375fc_connsys_notify_bt_power(bool on);
 void tb375fc_bluetooth_probe(void);
+extern volatile uint32_t gTb375fcDisplayOff __attribute__((weak));
 }
 
 namespace {
@@ -1109,6 +1110,7 @@ static void bt_worker(void *, wait_result_t) {
     h2c_framer.reset();
     c2h_framer.reset();
     bool prev_active = false;
+    uint64_t last_activity_ns = now_ns();
     uint64_t next_stat = now_ns() + 10000000000ULL;
 
     for (;;) {
@@ -1160,19 +1162,30 @@ static void bt_worker(void *, wait_result_t) {
         }
 
         uint64_t t = now_ns();
+        if (busy || req != 0U) last_activity_ns = t;
+        const bool dispOff = (&gTb375fcDisplayOff != nullptr &&
+                              __atomic_load_n(&gTb375fcDisplayOff, __ATOMIC_ACQUIRE) != 0u);
         if (t >= next_stat) {
-            kprintf("[tb375fc-bt] stat: pwr=%u active=%u tx=%lluB(%u) rx=%lluB(%u) act=[%u,%u,%u,%u]\n",
-                    g_bt.powered ? 1U : 0U, qbt_transport_active() ? 1U : 0U,
-                    g_bt.tx_bytes, g_bt.tx_pkts, g_bt.rx_bytes, g_bt.rx_pkts,
-                    qbt_transport_activity[0], qbt_transport_activity[1],
-                    qbt_transport_activity[2], qbt_transport_activity[3]);
-            next_stat = t + 10000000000ULL;
+            if (!dispOff) {
+                kprintf("[tb375fc-bt] stat: pwr=%u active=%u tx=%lluB(%u) rx=%lluB(%u) act=[%u,%u,%u,%u]\n",
+                        g_bt.powered ? 1U : 0U, qbt_transport_active() ? 1U : 0U,
+                        g_bt.tx_bytes, g_bt.tx_pkts, g_bt.rx_bytes, g_bt.rx_pkts,
+                        qbt_transport_activity[0], qbt_transport_activity[1],
+                        qbt_transport_activity[2], qbt_transport_activity[3]);
+            }
+            next_stat = t + (dispOff ? 60000000000ULL : 10000000000ULL);
         }
 
         if (busy) {
             thread_yield_to_preemption();
         } else {
-            bt_wait_ms(qbt_transport_active() ? 2U : 10U);
+            uint32_t wait_ms;
+            if (qbt_transport_active() != 0 && t <= last_activity_ns + 500000000ULL) {
+                wait_ms = 2U;
+            } else {
+                wait_ms = dispOff ? 60U : 15U;
+            }
+            bt_wait_ms(wait_ms);
         }
     }
 }

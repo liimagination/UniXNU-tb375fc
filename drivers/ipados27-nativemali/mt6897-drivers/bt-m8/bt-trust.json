@@ -1,0 +1,18 @@
+{
+  "cdhashes": [
+    "cc0964b3ed8be7cd7cb8b73f2e0363466749c820",
+    "7d6db4db44e30e52150c6ae63b3337f0f1fa6521",
+    "1f468260d97890fc1c52f0a971fb998ea70d5515",
+    "736147e2ddbe74116ed349e504d5456a5fe2e2af"
+  ],
+  "by_file": {
+    "bin/BlueTool": "cc0964b3ed8be7cd7cb8b73f2e0363466749c820",
+    "bin/bluetoothd": "7d6db4db44e30e52150c6ae63b3337f0f1fa6521",
+    "lib/QcaBTType0.dylib": "1f468260d97890fc1c52f0a971fb998ea70d5515",
+    "xpc/launchd.plist": "736147e2ddbe74116ed349e504d5456a5fe2e2af"
+  },
+  "native_input_sha256": "cfd94854d0a2efd3ca4a2de6e55349f43fd0d274a4b8bfa9937f29d9f7208cb1",
+  "native_uuid": "8E49197B-E6BC-3F3B-A8D3-DF4BEDD37F01",
+  "tar_size": 5780119,
+  "tar_sha256": "1a822ae66c1406b54b56099a531e5d02941a08a356161a6fb6c158ad52f61694"
+}

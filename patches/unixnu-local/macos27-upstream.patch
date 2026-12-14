@@ -1,0 +1,40 @@
+diff --git a/kits/XnuPrelink b/kits/XnuPrelink
+--- a/kits/XnuPrelink
++++ b/kits/XnuPrelink
+@@ -1 +1 @@
+-Subproject commit 440589b0c31625f17edf363e24b3c82c51c70bb9
++Subproject commit 440589b0c31625f17edf363e24b3c82c51c70bb9-dirty
+diff --git a/profiles/os/macos-27.3-26C5035r/patches/xnu/series b/profiles/os/macos-27.3-26C5035r/patches/xnu/series
+index 3315c99..2adc7c5 100644
+--- a/profiles/os/macos-27.3-26C5035r/patches/xnu/series
++++ b/profiles/os/macos-27.3-26C5035r/patches/xnu/series
+@@ -1,7 +1,7 @@
+ # OS patch paths for xnu-12377.121.6, one per line in application order.
+ # No Darwin 26 XNU source is published yet; 26C5035r runs on xnu-12377 with the Darwin 26 system
+ # calls and KPIs, the macOS machine options and the macOS kernel state added.
+-arch:../../../patches/xnu-12377/zzz-boot-progress.patch
++device:patches/xnu/boot-progress-tb375fc.patch
+ arch:../../../patches/xnu-12377/darwin26-syscalls.patch
+ arch:../../../patches/xnu-12377/darwin26-kpi.patch
+ arch:../../../patches/xnu-12377/darwin26-shared-region.patch
+diff --git a/scripts/build-xnu-4k-baseline.sh b/scripts/build-xnu-4k-baseline.sh
+index 394299b..25c29ff 100755
+--- a/scripts/build-xnu-4k-baseline.sh
++++ b/scripts/build-xnu-4k-baseline.sh
+@@ -194,6 +194,7 @@ if [ "$CRYPTO_BOOTSTRAP_MODE" = prelinked ]; then
+   # Only this source-provider entry is omitted; no POST or missing-provider
+   # failure is suppressed, and no replacement crypto callbacks are supplied.
+   EXTRA_MAKE_ARGS+=("prng_random.o_CFLAGS_ADD=-UXNU_SOURCE_CORECRYPTO14")
++  PRELINKED_CRYPTO_CFLAG=-DXNU_PRELINKED_CRYPTO_BOOTSTRAP=1
+ else
+   EXTRA_MAKE_ARGS+=("prng_random.o_CFLAGS_ADD=")
+ fi
+@@ -590,7 +591,7 @@ if [ "$NATIVE_PAN" != 0 ] && [ "$NATIVE_PAN" != 1 ]; then
+   echo 'XNU_NATIVE_PAN must be 0 or 1' >&2
+   exit 1
+ fi
+-EXTRA_CFLAGS="$EXTRA_CFLAGS -DXNU_NATIVE_PAN=$NATIVE_PAN"
++EXTRA_CFLAGS="$EXTRA_CFLAGS ${PRELINKED_CRYPTO_CFLAG:-} -DXNU_NATIVE_PAN=$NATIVE_PAN"
+ if [ "$NATIVE_PAN" = 1 ]; then
+   EXTRA_MAKE_ARGS+=("copyio.o_CFLAGS_ADD=-march=armv8.1-a")
+   EXTRA_MAKE_ARGS+=("pcb.o_CFLAGS_ADD=-march=armv8.1-a")

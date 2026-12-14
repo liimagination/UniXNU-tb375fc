@@ -2157,6 +2157,321 @@ def main():
         "v20ap log TURBO label for 1400MHz GPU tier",
     )
 
+    # v20as: Standby power savings in Tb375fcMaliDriver.cpp:
+    #   (1) GPUEB CMD_ACTIVE_SLEEP_CONTROL(0) when dispOff != 0 and GPU idle >500ms
+    #       (boot-arg mali-gpueb-sleep=1 default; 0 disables; keeps POWER_CONTROL(1) ON!).
+    #   (2) Race-free Peterson + gMali.gpuebLock MaliMmioGuard waking GPUEB (0->1) before
+    #       ANY Mali MMIO read/write, GPU submit, client teardown, or display-ON wake.
+    #   (3) Relax screen-off idle maliDriverWorker wait from 50ms SYS_CRITICAL to 500ms
+    #       normal coalesced assert_wait_timeout on &gMali.dvfsWakeEv (instant wakeup on dispOn/submit).
+    fixed_txt = replace_exact(
+        fixed_txt,
+        "    IOLock *wsLock;    /* Dedicated lightweight lock for pinned Slot 0 (WindowServer) so non-WS evictions NEVER stall WS/display */\n",
+        "    IOLock *wsLock;    /* Dedicated lightweight lock for pinned Slot 0 (WindowServer) so non-WS evictions NEVER stall WS/display */\n"
+        "    IOLock *gpuebLock; /* Leaf lock serializing GPUEB mailbox IPIs & ACTIVE_SLEEP 1<->0 */\n"
+        "    volatile uint32_t gpuebSleeping;\n"
+        "    volatile uint32_t maliMmioUsers;\n"
+        "    uint32_t gpuebSleepEn;\n",
+        "v20as MaliHwState add gpuebLock/gpuebSleeping/maliMmioUsers/gpuebSleepEn",
+    )
+    fixed_txt = replace_exact(
+        fixed_txt,
+        "static MaliHwState gMali = {};\n",
+        "static MaliHwState gMali = {};\n"
+        "static void gpuebEnsureAwake(const char *why) {\n"
+        "    if (__atomic_load_n(&gMali.gpuebSleeping, __ATOMIC_SEQ_CST) == 0u) return;\n"
+        "    if (!gMali.gpuebLock || !gMali.gpuebGpr.va || !gMali.gpuebMbox.va || !gMali.gpuebIpiMagic) return;\n"
+        "    IOLockLock(gMali.gpuebLock);\n"
+        "    if (__atomic_load_n(&gMali.gpuebSleeping, __ATOMIC_ACQUIRE) != 0u) {\n"
+        "        uintptr_t mboxVa = gMali.gpuebGpr.va + MBOX0_BASE_OFF;\n"
+        "        GfIpiMsg tx = {}, rx = {};\n"
+        "        tx.magic = gMali.gpuebIpiMagic;\n"
+        "        tx.cmd   = CMD_ACTIVE_SLEEP_CONTROL;\n"
+        "        tx.u.power_state = 1u;\n"
+        "        int rc = gpuebSendGfIpi(mboxVa, gMali.gpuebMbox.va, tx, &rx);\n"
+        "        __atomic_store_n(&gMali.gpuebSleeping, 0u, __ATOMIC_RELEASE);\n"
+        "        IOLog(\"Tb375fcMali: [mali-gpueb] ACTIVE_SLEEP 0->1 (rc=%d ret=%d why=%s)\\n\",\n"
+        "              rc, rx.u.return_value, why ? why : \"?\");\n"
+        "    }\n"
+        "    IOLockUnlock(gMali.gpuebLock);\n"
+        "}\n"
+        "struct MaliMmioGuard {\n"
+        "    explicit MaliMmioGuard(const char *why) {\n"
+        "        __atomic_add_fetch(&gMali.maliMmioUsers, 1u, __ATOMIC_SEQ_CST);\n"
+        "        gpuebEnsureAwake(why);\n"
+        "    }\n"
+        "    ~MaliMmioGuard() {\n"
+        "        __atomic_sub_fetch(&gMali.maliMmioUsers, 1u, __ATOMIC_RELEASE);\n"
+        "    }\n"
+        "};\n"
+        "static void gpuebTryEnterSleep(void) {\n"
+        "    if (!gMali.gpuebSleepEn || !gMali.gpuebLock || !gMali.gpuebGpr.va ||\n"
+        "        !gMali.gpuebMbox.va || !gMali.gpuebIpiMagic || !gMali.maliReg.va) return;\n"
+        "    if (__atomic_load_n(&gMali.gpuebSleeping, __ATOMIC_ACQUIRE) != 0u) return;\n"
+        "    IOLockLock(gMali.gpuebLock);\n"
+        "    if (__atomic_load_n(&gMali.gpuebSleeping, __ATOMIC_ACQUIRE) == 0u) {\n"
+        "        __atomic_store_n(&gMali.gpuebSleeping, 1u, __ATOMIC_SEQ_CST);\n"
+        "        const bool stillOff = (&gTb375fcDisplayOff != nullptr &&\n"
+        "                               __atomic_load_n(&gTb375fcDisplayOff, __ATOMIC_ACQUIRE) != 0u);\n"
+        "        const uint32_t users = __atomic_load_n(&gMali.maliMmioUsers, __ATOMIC_SEQ_CST);\n"
+        "        const uint32_t nwsW  = __atomic_load_n(&gMali.nonWsFenceWaiters, __ATOMIC_ACQUIRE);\n"
+        "        const uint32_t gpuSt = rd32(gMali.maliReg.va, GPU_STATUS);\n"
+        "        const uint32_t shRdy = rd32(gMali.maliReg.va, 0x0140u);\n"
+        "        uint64_t slpT = 0, slpNs = 0;\n"
+        "        clock_get_uptime(&slpT);\n"
+        "        absolutetime_to_nanoseconds(slpT, &slpNs);\n"
+        "        const uint64_t lastSub = __atomic_load_n(&gMali.lastSubmitNs, __ATOMIC_ACQUIRE);\n"
+        "        if (!stillOff || users != 0u || nwsW != 0u || shRdy != 0u ||\n"
+        "            (lastSub != 0ULL && slpNs < lastSub + 1000000000ULL)) {\n"
+        "            __atomic_store_n(&gMali.gpuebSleeping, 0u, __ATOMIC_RELEASE);\n"
+        "        } else {\n"
+        "            uintptr_t mboxVa = gMali.gpuebGpr.va + MBOX0_BASE_OFF;\n"
+        "            GfIpiMsg tx = {}, rx = {};\n"
+        "            tx.magic = gMali.gpuebIpiMagic;\n"
+        "            tx.cmd   = CMD_ACTIVE_SLEEP_CONTROL;\n"
+        "            tx.u.power_state = 0u;\n"
+        "            int rc = gpuebSendGfIpi(mboxVa, gMali.gpuebMbox.va, tx, &rx);\n"
+        "            if (rc != 0 || rx.u.return_value < 0) {\n"
+        "                __atomic_store_n(&gMali.gpuebSleeping, 0u, __ATOMIC_RELEASE);\n"
+        "            }\n"
+        "            IOLog(\"Tb375fcMali: [mali-gpueb] ACTIVE_SLEEP 1->0 (rc=%d ret=%d gpu_st=0x%x sh=0x%x)\\n\",\n"
+        "                  rc, rx.u.return_value, gpuSt, shRdy);\n"
+        "        }\n"
+        "    }\n"
+        "    IOLockUnlock(gMali.gpuebLock);\n"
+        "}\n",
+        "v20as GPUEB ACTIVE_SLEEP helpers and race-free MaliMmioGuard",
+    )
+    fixed_txt = replace_exact(
+        fixed_txt,
+        "void Tb375fcMaliUserClient::free(void) {\n"
+        "    tb375fc_vdec_close_owner(this);",
+        "void Tb375fcMaliUserClient::free(void) {\n"
+        "    MaliMmioGuard mmioGuard(\"uc-free\");\n"
+        "    tb375fc_vdec_close_owner(this);",
+        "v20as MaliMmioGuard in Tb375fcMaliUserClient::free",
+    )
+    fixed_txt = replace_exact(
+        fixed_txt,
+        "    switch (selector) {\n"
+        "    case MALI_SEL_DEBUG_LOG: {",
+        "    if (selector != MALI_SEL_DEBUG_LOG && selector < MALI_SEL_VDEC_QUERY) {\n"
+        "        __atomic_add_fetch(&gMali.maliMmioUsers, 1u, __ATOMIC_SEQ_CST);\n"
+        "        gpuebEnsureAwake(\"ext\");\n"
+        "    }\n"
+        "    struct ExtMmioRelease {\n"
+        "        bool armed;\n"
+        "        ~ExtMmioRelease() { if (armed) __atomic_sub_fetch(&gMali.maliMmioUsers, 1u, __ATOMIC_RELEASE); }\n"
+        "    } extMmioRel{ selector != MALI_SEL_DEBUG_LOG && selector < MALI_SEL_VDEC_QUERY };\n"
+        "    switch (selector) {\n"
+        "    case MALI_SEL_DEBUG_LOG: {",
+        "v20as guard all Mali MMIO externalMethod selectors against GPUEB sleep",
+    )
+    fixed_txt = replace_exact(
+        fixed_txt,
+        "    if (qCount == 0u || targetSeq == 0ULL) {\n"
+        "        owner->release();\n"
+        "        return 0u;\n"
+        "    }",
+        "    if (qCount == 0u || targetSeq == 0ULL) {\n"
+        "        owner->release();\n"
+        "        return 0u;\n"
+        "    }\n"
+        "    MaliMmioGuard wsMmioGuard(\"ws-sync\");",
+        "v20as MaliMmioGuard in tb375fc_mali_wait_ws_seq",
+    )
+    fixed_txt = replace_exact(
+        fixed_txt,
+        "    gMali.lock      = IOLockAlloc();\n"
+        "    gMali.schedLock = IOLockAlloc();\n"
+        "    gMali.wsLock    = IOLockAlloc();",
+        "    gMali.lock      = IOLockAlloc();\n"
+        "    gMali.schedLock = IOLockAlloc();\n"
+        "    gMali.wsLock    = IOLockAlloc();\n"
+        "    gMali.gpuebLock = IOLockAlloc();\n"
+        "    {\n"
+        "        uint32_t slpArg = 1u;\n"
+        "        PE_parse_boot_argn(\"mali-gpueb-sleep\", &slpArg, sizeof(slpArg));\n"
+        "        gMali.gpuebSleepEn = (slpArg != 0u) ? 1u : 0u;\n"
+        "        IOLog(\"Tb375fcMali: [mali-gpueb] mali-gpueb-sleep=%u\\n\", gMali.gpuebSleepEn);\n"
+        "    }",
+        "v20as allocate gpuebLock and parse mali-gpueb-sleep boot-arg (default 1)",
+    )
+    fixed_txt = replace_exact(
+        fixed_txt,
+        "        auto commitGpuOpp = [&](uint32_t tier) {\n"
+        "            if (!gMali.gpuebGpr.va || !gMali.gpuebMbox.va || !gMali.gpuebIpiMagic) return;\n"
+        "            uintptr_t mboxVa = gMali.gpuebGpr.va + MBOX0_BASE_OFF;\n"
+        "            GfIpiMsg tx = {}, rx = {};\n"
+        "            if (tier > 0u) {\n"
+        "                tx.magic = gMali.gpuebIpiMagic;\n"
+        "                tx.cmd   = CMD_ACTIVE_SLEEP_CONTROL;\n"
+        "                tx.u.power_state = 1u;\n"
+        "                (void)gpuebSendGfIpi(mboxVa, gMali.gpuebMbox.va, tx, &rx);\n"
+        "            }\n"
+        "            uint32_t gIdx = (tier >= 3u) ? gMali.turboGpuIdx : ((tier == 2u) ? gMali.bestGpuIdx : ((tier == 1u) ? gMali.medGpuIdx : gMali.idleGpuIdx));\n"
+        "            uint32_t sIdx = (tier >= 3u) ? gMali.turboStackIdx : ((tier == 2u) ? gMali.bestStackIdx : ((tier == 1u) ? gMali.medStackIdx : gMali.idleStackIdx));\n"
+        "            memset(&tx, 0, sizeof(tx)); memset(&rx, 0, sizeof(rx));\n"
+        "            tx.magic = gMali.gpuebIpiMagic;\n"
+        "            tx.cmd   = CMD_COMMIT;\n"
+        "            tx.target = 0u;\n"
+        "            tx.u.raw[0] = gIdx;\n"
+        "            (void)gpuebSendGfIpi(mboxVa, gMali.gpuebMbox.va, tx, &rx);\n"
+        "            if (gMali.hasStackDomain) {\n"
+        "                memset(&tx, 0, sizeof(tx)); memset(&rx, 0, sizeof(rx));\n"
+        "                tx.magic = gMali.gpuebIpiMagic;\n"
+        "                tx.cmd   = CMD_COMMIT;\n"
+        "                tx.target = 1u;\n"
+        "                tx.u.raw[0] = sIdx;\n"
+        "                (void)gpuebSendGfIpi(mboxVa, gMali.gpuebMbox.va, tx, &rx);\n"
+        "            }\n"
+        "            __atomic_store_n(&gMali.gpuTier, tier, __ATOMIC_RELEASE);\n"
+        "        };",
+        "        auto commitGpuOpp = [&](uint32_t tier) {\n"
+        "            if (!gMali.gpuebGpr.va || !gMali.gpuebMbox.va || !gMali.gpuebIpiMagic) return;\n"
+        "            if (gMali.gpuebLock) IOLockLock(gMali.gpuebLock);\n"
+        "            uintptr_t mboxVa = gMali.gpuebGpr.va + MBOX0_BASE_OFF;\n"
+        "            GfIpiMsg tx = {}, rx = {};\n"
+        "            if (tier > 0u) {\n"
+        "                const bool wasSlp = (__atomic_load_n(&gMali.gpuebSleeping, __ATOMIC_ACQUIRE) != 0u);\n"
+        "                tx.magic = gMali.gpuebIpiMagic;\n"
+        "                tx.cmd   = CMD_ACTIVE_SLEEP_CONTROL;\n"
+        "                tx.u.power_state = 1u;\n"
+        "                int arc = gpuebSendGfIpi(mboxVa, gMali.gpuebMbox.va, tx, &rx);\n"
+        "                if (wasSlp) {\n"
+        "                    __atomic_store_n(&gMali.gpuebSleeping, 0u, __ATOMIC_RELEASE);\n"
+        "                    IOLog(\"Tb375fcMali: [mali-gpueb] ACTIVE_SLEEP 0->1 (rc=%d ret=%d why=commit)\\n\", arc, rx.u.return_value);\n"
+        "                }\n"
+        "            } else if (__atomic_load_n(&gMali.gpuebSleeping, __ATOMIC_ACQUIRE) != 0u) {\n"
+        "                __atomic_store_n(&gMali.gpuTier, 0u, __ATOMIC_RELEASE);\n"
+        "                if (gMali.gpuebLock) IOLockUnlock(gMali.gpuebLock);\n"
+        "                return;\n"
+        "            }\n"
+        "            uint32_t gIdx = (tier >= 3u) ? gMali.turboGpuIdx : ((tier == 2u) ? gMali.bestGpuIdx : ((tier == 1u) ? gMali.medGpuIdx : gMali.idleGpuIdx));\n"
+        "            uint32_t sIdx = (tier >= 3u) ? gMali.turboStackIdx : ((tier == 2u) ? gMali.bestStackIdx : ((tier == 1u) ? gMali.medStackIdx : gMali.idleStackIdx));\n"
+        "            memset(&tx, 0, sizeof(tx)); memset(&rx, 0, sizeof(rx));\n"
+        "            tx.magic = gMali.gpuebIpiMagic;\n"
+        "            tx.cmd   = CMD_COMMIT;\n"
+        "            tx.target = 0u;\n"
+        "            tx.u.raw[0] = gIdx;\n"
+        "            (void)gpuebSendGfIpi(mboxVa, gMali.gpuebMbox.va, tx, &rx);\n"
+        "            if (gMali.hasStackDomain) {\n"
+        "                memset(&tx, 0, sizeof(tx)); memset(&rx, 0, sizeof(rx));\n"
+        "                tx.magic = gMali.gpuebIpiMagic;\n"
+        "                tx.cmd   = CMD_COMMIT;\n"
+        "                tx.target = 1u;\n"
+        "                tx.u.raw[0] = sIdx;\n"
+        "                (void)gpuebSendGfIpi(mboxVa, gMali.gpuebMbox.va, tx, &rx);\n"
+        "            }\n"
+        "            __atomic_store_n(&gMali.gpuTier, tier, __ATOMIC_RELEASE);\n"
+        "            if (gMali.gpuebLock) IOLockUnlock(gMali.gpuebLock);\n"
+        "        };",
+        "v20as serialize commitGpuOpp with gpuebLock and clear gpuebSleeping on wake",
+    )
+    fixed_txt = replace_exact(
+        fixed_txt,
+        "        uint32_t tick = 0, logSeq = 0;\n"
+        "        for (;;) {\n"
+        "            const bool dispOff = (&gTb375fcDisplayOff != nullptr && __atomic_load_n(&gTb375fcDisplayOff, __ATOMIC_ACQUIRE) != 0u);\n"
+        "            assert_wait_timeout_with_leeway(reinterpret_cast<event_t>(&gMali.dvfsWakeEv),\n"
+        "                                            THREAD_UNINT, TIMEOUT_URGENCY_SYS_CRITICAL,\n"
+        "                                            dispOff ? 50000u : 10000u, 0, kMicrosecondScale);\n"
+        "            thread_block(THREAD_CONTINUE_NULL);\n"
+        "            tick += dispOff ? 5u : 1u;\n"
+        "            uint64_t nowT = 0, nowNs = 0;\n"
+        "            clock_get_uptime(&nowT);\n"
+        "            absolutetime_to_nanoseconds(nowT, &nowNs);",
+        "        uint32_t tick = 0, logSeq = 0;\n"
+        "        uint64_t dispOffSinceNs = 0ULL;\n"
+        "        for (;;) {\n"
+        "            const bool dispOffPre = (&gTb375fcDisplayOff != nullptr && __atomic_load_n(&gTb375fcDisplayOff, __ATOMIC_ACQUIRE) != 0u);\n"
+        "            const bool deepWait = dispOffPre &&\n"
+        "                (__atomic_load_n(&gMali.cpuTier, __ATOMIC_RELAXED) == 3u) &&\n"
+        "                (__atomic_load_n(&gMali.gpuTier, __ATOMIC_RELAXED) == 0u) &&\n"
+        "                (!gMali.gpuebSleepEn || __atomic_load_n(&gMali.gpuebSleeping, __ATOMIC_ACQUIRE) != 0u);\n"
+        "            if (deepWait) {\n"
+        "                assert_wait_timeout(reinterpret_cast<event_t>(&gMali.dvfsWakeEv),\n"
+        "                                    THREAD_UNINT, 500u, kMillisecondScale);\n"
+        "                thread_block(THREAD_CONTINUE_NULL);\n"
+        "            } else {\n"
+        "                assert_wait_timeout_with_leeway(reinterpret_cast<event_t>(&gMali.dvfsWakeEv),\n"
+        "                                                THREAD_UNINT, TIMEOUT_URGENCY_SYS_CRITICAL,\n"
+        "                                                dispOffPre ? 50000u : 10000u, 0, kMicrosecondScale);\n"
+        "                thread_block(THREAD_CONTINUE_NULL);\n"
+        "            }\n"
+        "            const bool dispOff = (&gTb375fcDisplayOff != nullptr && __atomic_load_n(&gTb375fcDisplayOff, __ATOMIC_ACQUIRE) != 0u);\n"
+        "            tick += deepWait ? 50u : (dispOff ? 5u : 1u);\n"
+        "            uint64_t nowT = 0, nowNs = 0;\n"
+        "            clock_get_uptime(&nowT);\n"
+        "            absolutetime_to_nanoseconds(nowT, &nowNs);\n"
+        "            if (dispOff) {\n"
+        "                if (dispOffSinceNs == 0ULL) dispOffSinceNs = nowNs;\n"
+        "            } else {\n"
+        "                dispOffSinceNs = 0ULL;\n"
+        "                gpuebEnsureAwake(\"worker-disp-on\");\n"
+        "            }",
+        "v20as maliDriverWorker 500ms coalesced idle standby wait + dispOffSinceNs tracking",
+    )
+    fixed_txt = replace_exact(
+        fixed_txt,
+        "            const bool dueLog = ((tick <= 12000u && (tick % 500u) < (dispOff ? 5u : 1u)) || ((tick % 1000u) < (dispOff ? 5u : 1u)));\n"
+        "            if (dueLog) {\n"
+        "                ++logSeq;\n"
+        "                uint64_t curCyc = readGpuCycles();",
+        "            if (dispOff && gMali.gpuebSleepEn &&\n"
+        "                __atomic_load_n(&gMali.gpuebSleeping, __ATOMIC_ACQUIRE) == 0u &&\n"
+        "                __atomic_load_n(&gMali.cpuTier, __ATOMIC_ACQUIRE) == 3u &&\n"
+        "                __atomic_load_n(&gMali.gpuTier, __ATOMIC_ACQUIRE) == 0u &&\n"
+        "                dispOffSinceNs != 0ULL && nowNs >= dispOffSinceNs + 500000000ULL &&\n"
+        "                (subNs == 0ULL || nowNs >= subNs + 500000000ULL)) {\n"
+        "                gpuebTryEnterSleep();\n"
+        "            }\n"
+        "            const uint64_t logPeriodNs = dispOff ? 30000000000ULL\n"
+        "                                                 : ((tick <= 12000u) ? 5000000000ULL : 10000000000ULL);\n"
+        "            const bool dueLog = (nowNs >= prevLogNs + logPeriodNs);\n"
+        "            if (dueLog) {\n"
+        "                ++logSeq;\n"
+        "                const bool gSlp = (__atomic_load_n(&gMali.gpuebSleeping, __ATOMIC_ACQUIRE) != 0u);\n"
+        "                uint64_t curCyc = gSlp ? prevCyc : readGpuCycles();",
+        "v20as engage GPUEB ACTIVE_SLEEP(0) after 500ms idle screen-off + sleep-safe heartbeat",
+    )
+    fixed_txt = replace_exact(
+        fixed_txt,
+        "                const char *tstr = (wantTier == 3u) ? \"SLEEP\" : ((wantGpuTier >= 3u) ? \"TURBO\" : ((wantTier >= 2u) ? \"BURST\" : ((wantTier == 1u) ? \"MED\" : \"IDLE\")));\n"
+        "                uint32_t tl0 = gMali.csramMap.va ? rd32(gMali.csramMap.va, 0xc00u + 0x1208u) : 0u;\n"
+        "                uint32_t tl1 = gMali.csramMap.va ? rd32(gMali.csramMap.va, 0xc00u + 0x120cu) : 0u;\n"
+        "                uint32_t tl2 = gMali.csramMap.va ? rd32(gMali.csramMap.va, 0xc00u + 0x1210u) : 0u;\n"
+        "                IOLog(\"Tb375fcMali: [mali-hw #%u %s] gf=%u sf=%u gv=%u avgMHz=%u sh=0x%x | dram=%u cpu=%u/%u/%u/%u req=%u/%u/%u tlim=%u/%u/%u tc=%u dvfs=%u/%u\\n\",\n"
+        "                      logSeq, tstr, gf, sf, gv, avgMhz,\n"
+        "                      gMali.maliReg.va ? rd32(gMali.maliReg.va, 0x0140u) : 0u,",
+        "                const char *tstr = (wantTier == 3u) ? (gSlp ? \"SLEEP-26M\" : \"SLEEP\") : ((wantGpuTier >= 3u) ? \"TURBO\" : ((wantTier >= 2u) ? \"BURST\" : ((wantTier == 1u) ? \"MED\" : \"IDLE\")));\n"
+        "                uint32_t tl0 = gMali.csramMap.va ? rd32(gMali.csramMap.va, 0xc00u + 0x1208u) : 0u;\n"
+        "                uint32_t tl1 = gMali.csramMap.va ? rd32(gMali.csramMap.va, 0xc00u + 0x120cu) : 0u;\n"
+        "                uint32_t tl2 = gMali.csramMap.va ? rd32(gMali.csramMap.va, 0xc00u + 0x1210u) : 0u;\n"
+        "                IOLog(\"Tb375fcMali: [mali-hw #%u %s] gf=%u sf=%u gv=%u avgMHz=%u sh=0x%x | dram=%u cpu=%u/%u/%u/%u req=%u/%u/%u tlim=%u/%u/%u tc=%u dvfs=%u/%u\\n\",\n"
+        "                      logSeq, tstr, gf, sf, gv, avgMhz,\n"
+        "                      (!gSlp && gMali.maliReg.va) ? rd32(gMali.maliReg.va, 0x0140u) : 0u,",
+        "v20as skip maliReg SHADER_READY read while GPUEB sleeping and tag SLEEP-26M",
+    )
+    fixed_txt = replace_exact(
+        fixed_txt,
+        "extern \"C\" void tb375fc_mali_note_display_power(bool on) {\n"
+        "    if (on) {\n"
+        "        tb375fc_mali_note_ui_activity();\n"
+        "    }\n"
+        "    /* Run 33d: on screen-off, let maliDriverWorker transition CPU/GPU/DRAM asynchronously\n"
+        "     * within <=10ms via gTb375fcDisplayOff (avoiding synchronous MMIO inside Backlight lock path). */\n"
+        "}",
+        "extern \"C\" void tb375fc_mali_note_display_power(bool on) {\n"
+        "    if (on) {\n"
+        "        gpuebEnsureAwake(\"disp-pwr-on\");\n"
+        "        tb375fc_mali_note_ui_activity();\n"
+        "    }\n"
+        "    thread_wakeup(reinterpret_cast<event_t>(&gMali.dvfsWakeEv));\n"
+        "}",
+        "v20as wake GPUEB and dvfsWakeEv immediately on tb375fc_mali_note_display_power",
+    )
+
     drv_src = KDRV_DIR / "Tb375fcMaliDriver.cpp"
     drv_src.write_text(fixed_txt)
     drv_obj = KDRV_DIR / "Tb375fcMaliDriver.o"
@@ -3354,6 +3669,359 @@ def main():
         "}",
         "NativeLegacyDisplay v20i export tb375fc_display_kick_vsync for power-button wake",
     )
+    # v20as: Display standby power savings in NativeLegacyDisplay.cpp:
+    #   (a) Export native_legacy_panel_off (updated on setPowerState & tb375fc_display_standby_notify).
+    #   (b) Default ON (disp-off-60hz=1): drop dual-DSI scanout 120Hz -> 60Hz on screen-off (~1.3 GB/s saved),
+    #       restore boot target (120Hz/144Hz) on wake, serialized on dedicated mtkStandbyWorker + gMtkDsiOpLock.
+    #   (c) Opt-in & live-testable (dsi-sleep=1 boot-arg, default 0; live CDC @@TB375FC_DSI:SLEEP1/0@@):
+    #       stop VDO mode + send MIPI DCS 0x28 (20ms) + 0x10 (120ms), keeping panel reset/bias/vddio HIGH
+    #       (preserves NT36532 touch SRAM!). Wake via DCS 0x11 (120ms) + 0x29 (20ms) + start VDO + 120Hz.
+    #   (d) Flip guards in mtkVblankFlipLoop (pipe=1) & halfPresenterLoop (pipe=0) ensure clean wake before flip.
+    fixed_disp = replace_exact(
+        fixed_disp,
+        "extern \"C\" int sysctl_thread_bind_cpuid(int cpuid);\n"
+        "extern \"C\" int cpu_number(void);\n"
+        "static volatile uint64_t gMtkDsiPeriodNs = 0ULL;",
+        "extern \"C\" int sysctl_thread_bind_cpuid(int cpuid);\n"
+        "extern \"C\" int cpu_number(void);\n"
+        "extern \"C\" volatile uint32_t native_legacy_panel_off = 0u;\n"
+        "static volatile uint64_t gMtkDsiPeriodNs = 0ULL;\n"
+        "static IOLock *gMtkDsiOpLock = nullptr;\n"
+        "static IOLock *gMtkStandbyLock = nullptr;\n"
+        "static bool gMtkStandbyInit = false;\n"
+        "static uint32_t gMtkBootTargetHz = 120u;\n"
+        "static uint32_t gMtkDispOff60HzEn = 1u;\n"
+        "static volatile uint32_t gMtkDsiSleepMode = 0u;\n"
+        "static volatile uint32_t gMtkDsiInSleep = 0u;\n"
+        "static volatile uint32_t gMtkStandbyWantOff = 0u;\n"
+        "static volatile uint32_t gMtkStandbySeq = 0u;\n"
+        "static void mtkDsiExitSleep(const char *why);",
+        "NativeLegacyDisplay v20as export native_legacy_panel_off + standby/DCS sleep state",
+    )
+    fixed_disp = replace_exact(
+        fixed_disp,
+        "        const uint32_t vbUs = mtkWaitVblank();\n"
+        "        if (gMtkWaitMode == 1u && gMtkSofReady && gMtkOvl0) {\n"
+        "            mtkClearIntsta(&gMtkOvl0[0x008 / 4], 0x1u);\n"
+        "            if (gMtkOvl1Ready && gMtkOvl1) mtkClearIntsta(&gMtkOvl1[0x008 / 4], 0x1u);\n"
+        "        }\n"
+        "        const uint64_t tFlip0 = mach_continuous_time();\n"
+        "        uint32_t sofUs = 0u;\n"
+        "        uint64_t flipUsInner = 0ULL;",
+        "        if (__atomic_load_n(&gMtkDsiInSleep, __ATOMIC_ACQUIRE) != 0u) {\n"
+        "            mtkDsiExitSleep(\"flip-pipe1\");\n"
+        "        }\n"
+        "        const uint32_t vbUs = mtkWaitVblank();\n"
+        "        if (gMtkWaitMode == 1u && gMtkSofReady && gMtkOvl0) {\n"
+        "            mtkClearIntsta(&gMtkOvl0[0x008 / 4], 0x1u);\n"
+        "            if (gMtkOvl1Ready && gMtkOvl1) mtkClearIntsta(&gMtkOvl1[0x008 / 4], 0x1u);\n"
+        "        }\n"
+        "        const uint64_t tFlip0 = mach_continuous_time();\n"
+        "        uint32_t sofUs = 0u;\n"
+        "        uint64_t flipUsInner = 0ULL;",
+        "NativeLegacyDisplay v20as guard pipe=1 flip against DCS sleep",
+    )
+    fixed_disp = replace_exact(
+        fixed_disp,
+        "                    mtkDrawFpsHud(job.zcSlot, (uint32_t)job.srcStride);\n"
+        "                    const uint32_t vbUs = mtkWaitVblank();",
+        "                    mtkDrawFpsHud(job.zcSlot, (uint32_t)job.srcStride);\n"
+        "                    if (__atomic_load_n(&gMtkDsiInSleep, __ATOMIC_ACQUIRE) != 0u) {\n"
+        "                        mtkDsiExitSleep(\"flip-pipe0\");\n"
+        "                    }\n"
+        "                    const uint32_t vbUs = mtkWaitVblank();",
+        "NativeLegacyDisplay v20as guard pipe=0 flip against DCS sleep",
+    )
+    fixed_disp = replace_exact(
+        fixed_disp,
+        "static void mtkSwitchDsiRefresh(uint32_t targetHz, uint8_t cmdDataId) {\n"
+        "    if (!gMtkZcOn || !gMtkDsi0 || !gMtkDsi1 || !gMtkDsiSaved) {\n"
+        "        IOLog(\"NativeLegacyDisplay: MT6897 DSI switch skipped (zc=%u dsi=%p/%p saved=%u)\\n\",\n"
+        "              gMtkZcOn ? 1u : 0u, (const void *)gMtkDsi0, (const void *)gMtkDsi1, gMtkDsiSaved ? 1u : 0u);\n"
+        "        return;\n"
+        "    }\n"
+        "    const uint32_t perBefore = mtkMeasureRefreshUs();",
+        "static void mtkApplyDsiTimingsAndPanelHz(uint32_t targetHz, uint8_t cmdDataId, uint32_t *outCmdOk) {\n"
+        "    uint32_t hsa0, hbp0, hfp0, vfp0, hsa1, hbp1, hfp1, vfp1;\n"
+        "    if (targetHz == 144u) {\n"
+        "        hsa0 = gMtkDsiBootHsa0; hbp0 = gMtkDsiBootHbp0; hfp0 = gMtkDsiBootHfp0; vfp0 = gMtkDsiBootVfp0;\n"
+        "        hsa1 = gMtkDsiBootHsa1; hbp1 = gMtkDsiBootHbp1; hfp1 = gMtkDsiBootHfp1; vfp1 = gMtkDsiBootVfp1;\n"
+        "    } else {\n"
+        "        const bool isSyncPulse = ((gMtkDsiBootMode0 & 3u) == 1u);\n"
+        "        const uint32_t newHsa = isSyncPulse ? 20u : 28u;\n"
+        "        const uint32_t newHbp = isSyncPulse ? 256u : 284u;\n"
+        "        const uint32_t newHfp = 260u;\n"
+        "        const uint32_t newVfp = (targetHz == 60u) ? 2076u : 26u;\n"
+        "        hsa0 = newHsa; hbp0 = newHbp; hfp0 = (gMtkDsiBootHfp0 & ~0x7FFFu) | (newHfp & 0x7FFFu); vfp0 = newVfp;\n"
+        "        hsa1 = newHsa; hbp1 = newHbp; hfp1 = (gMtkDsiBootHfp1 & ~0x7FFFu) | (newHfp & 0x7FFFu); vfp1 = newVfp;\n"
+        "    }\n"
+        "    gMtkDsi0[0x050 / 4] = hsa0; gMtkDsi1[0x050 / 4] = hsa1;\n"
+        "    gMtkDsi0[0x054 / 4] = hbp0; gMtkDsi1[0x054 / 4] = hbp1;\n"
+        "    gMtkDsi0[0x058 / 4] = hfp0; gMtkDsi1[0x058 / 4] = hfp1;\n"
+        "    gMtkDsi0[0x028 / 4] = vfp0; gMtkDsi1[0x028 / 4] = vfp1;\n"
+        "    __asm__ volatile(\"dsb sy\" ::: \"memory\");\n"
+        "    const uint8_t b2 = (targetHz == 144u) ? 0x80u : 0x91u;\n"
+        "    const uint8_t b3 = (targetHz == 144u) ? 0x00u : 0x40u;\n"
+        "    uint32_t cmdOk = 0u;\n"
+        "    if (mtkDsiSendCmdDual(cmdDataId, 0xFFu, 0x10u)) cmdOk |= 1u;\n"
+        "    if (mtkDsiSendCmdDual(cmdDataId, 0xFBu, 0x01u)) cmdOk |= 2u;\n"
+        "    if (mtkDsiSendCmdDual(cmdDataId, 0xB2u, b2))    cmdOk |= 4u;\n"
+        "    if (mtkDsiSendCmdDual(cmdDataId, 0xB3u, b3))    cmdOk |= 8u;\n"
+        "    if (outCmdOk) *outCmdOk = cmdOk;\n"
+        "}\n"
+        "static void mtkDsiStartVdoRegs(void) {\n"
+        "    gMtkDsi0[0x000 / 4] = 0u;\n"
+        "    gMtkDsi1[0x000 / 4] = 0u;\n"
+        "    gMtkDsi0[0x014 / 4] = gMtkDsiBootMode0;\n"
+        "    gMtkDsi1[0x014 / 4] = gMtkDsiBootMode1;\n"
+        "    gMtkDsi1[0x010 / 4] = gMtkDsiBootCon1;\n"
+        "    __asm__ volatile(\"dsb sy\" ::: \"memory\");\n"
+        "    if (gMtkDmutx0) gMtkDmutx0[0x020 / 4] = 1u;\n"
+        "    if (gMtkOmutx0) gMtkOmutx0[0x020 / 4] = 1u;\n"
+        "    if (gMtkDmutx1) gMtkDmutx1[0x020 / 4] = 1u;\n"
+        "    if (gMtkOmutx1) gMtkOmutx1[0x020 / 4] = 1u;\n"
+        "    __asm__ volatile(\"dsb sy\" ::: \"memory\");\n"
+        "    gMtkDsi0[0x000 / 4] = 0u;\n"
+        "    __asm__ volatile(\"dsb sy\" ::: \"memory\");\n"
+        "    gMtkDsi0[0x000 / 4] = 1u;\n"
+        "    __asm__ volatile(\"dsb sy\" ::: \"memory\");\n"
+        "}\n"
+        "static void mtkDsiExitSleepLocked(const char *why, uint32_t targetHz) {\n"
+        "    if (!__atomic_load_n(&gMtkDsiInSleep, __ATOMIC_ACQUIRE)) return;\n"
+        "    if (!gMtkZcOn || !gMtkDsi0 || !gMtkDsi1 || !gMtkDsiSaved) {\n"
+        "        __atomic_store_n(&gMtkDsiInSleep, 0u, __ATOMIC_RELEASE);\n"
+        "        return;\n"
+        "    }\n"
+        "    uint32_t slpOk = 0u, hzOk = 0u;\n"
+        "    if (mtkDsiSendCmdDual(0x05u, 0x11u, 0x00u)) slpOk |= 1u;\n"
+        "    IOSleep(120);\n"
+        "    if (mtkDsiSendCmdDual(0x05u, 0x29u, 0x00u)) slpOk |= 2u;\n"
+        "    IOSleep(20);\n"
+        "    mtkApplyDsiTimingsAndPanelHz(targetHz, 0x15u, &hzOk);\n"
+        "    mtkDsiStartVdoRegs();\n"
+        "    __atomic_store_n(&gMtkDsiInSleep, 0u, __ATOMIC_RELEASE);\n"
+        "    IOSleep(25);\n"
+        "    const uint64_t perNs = mtkMeasureRefreshNs(12u);\n"
+        "    const uint32_t perUs = perNs ? (uint32_t)((perNs + 500ULL) / 1000ULL) : 0u;\n"
+        "    if (perNs >= 4000000ULL && perNs <= 40000000ULL) {\n"
+        "        gMtkDsiCurHz = (1000000u + perUs / 2u) / perUs;\n"
+        "        __atomic_store_n(&gMtkDsiPeriodNs, perNs, __ATOMIC_RELEASE);\n"
+        "        mtkPeriodEstReset();\n"
+        "    }\n"
+        "    IOLog(\"NativeLegacyDisplay: [dsi-sleep] EXIT(%s) -> %uHz slpOk=0x%x hzOk=0x%x per=%lluns(~%uHz)\\n\",\n"
+        "          why ? why : \"?\", targetHz, slpOk, hzOk, (unsigned long long)perNs, gMtkDsiCurHz);\n"
+        "}\n"
+        "static void mtkDsiExitSleep(const char *why) {\n"
+        "    if (!__atomic_load_n(&gMtkDsiInSleep, __ATOMIC_ACQUIRE)) return;\n"
+        "    if (gMtkDsiOpLock) IOLockLock(gMtkDsiOpLock);\n"
+        "    mtkDsiExitSleepLocked(why, gMtkBootTargetHz);\n"
+        "    if (gMtkDsiOpLock) IOLockUnlock(gMtkDsiOpLock);\n"
+        "}\n"
+        "static void mtkDsiEnterSleep(const char *why) {\n"
+        "    if (!gMtkZcOn || !gMtkDsi0 || !gMtkDsi1 || !gMtkDsiSaved) return;\n"
+        "    if (gMtkDsiOpLock) IOLockLock(gMtkDsiOpLock);\n"
+        "    if (__atomic_load_n(&gMtkDsiInSleep, __ATOMIC_ACQUIRE) != 0u) {\n"
+        "        if (gMtkDsiOpLock) IOLockUnlock(gMtkDsiOpLock);\n"
+        "        return;\n"
+        "    }\n"
+        "    bool lockedFlip = false;\n"
+        "    if (gMtkFlipLock) {\n"
+        "        uint64_t tWait = mach_continuous_time();\n"
+        "        IOLockLock(gMtkFlipLock);\n"
+        "        while (gMtkFlipBusy && tbTicksToUs(mach_continuous_time() - tWait) < 25000ULL) {\n"
+        "            IOLockUnlock(gMtkFlipLock);\n"
+        "            delay_for_interval(200u, 1000u);\n"
+        "            IOLockLock(gMtkFlipLock);\n"
+        "        }\n"
+        "        gMtkFlipBusy = true;\n"
+        "        IOLockUnlock(gMtkFlipLock);\n"
+        "        lockedFlip = true;\n"
+        "    }\n"
+        "    (void)mtkWaitVblank();\n"
+        "    gMtkDsi0[0x014 / 4] = 0u;\n"
+        "    gMtkDsi1[0x014 / 4] = 0u;\n"
+        "    gMtkDsi0[0x000 / 4] = 0u;\n"
+        "    gMtkDsi1[0x000 / 4] = 0u;\n"
+        "    __asm__ volatile(\"dsb sy\" ::: \"memory\");\n"
+        "    const uint32_t stopUs0 = mtkDsiPollIdle(gMtkDsi0, 50000u);\n"
+        "    const uint32_t stopUs1 = mtkDsiPollIdle(gMtkDsi1, 50000u);\n"
+        "    /* Send MIPI DCS 0x28 (Display Off) + 0x10 (Sleep In) — keep reset/bias/vddio HIGH! */\n"
+        "    uint32_t slpOk = 0u;\n"
+        "    if (mtkDsiSendCmdDual(0x05u, 0x28u, 0x00u)) slpOk |= 1u;\n"
+        "    IOSleep(20);\n"
+        "    if (mtkDsiSendCmdDual(0x05u, 0x10u, 0x00u)) slpOk |= 2u;\n"
+        "    IOSleep(120);\n"
+        "    __atomic_store_n(&gMtkDsiInSleep, 1u, __ATOMIC_RELEASE);\n"
+        "    if (lockedFlip) {\n"
+        "        IOLockLock(gMtkFlipLock);\n"
+        "        gMtkFlipBusy = false;\n"
+        "        IOLockWakeup(gMtkFlipLock, (void *)&gMtkFlipBusy, false);\n"
+        "        IOLockUnlock(gMtkFlipLock);\n"
+        "    }\n"
+        "    IOLog(\"NativeLegacyDisplay: [dsi-sleep] ENTER(%s) stopUs=(%u,%u) cmdOk=0x%x (CMD mode halted, rails kept HIGH)\\n\",\n"
+        "          why ? why : \"?\", stopUs0, stopUs1, slpOk);\n"
+        "    if (gMtkDsiOpLock) IOLockUnlock(gMtkDsiOpLock);\n"
+        "}\n"
+        "static void mtkSwitchDsiRefresh(uint32_t targetHz, uint8_t cmdDataId) {\n"
+        "    if (!gMtkZcOn || !gMtkDsi0 || !gMtkDsi1 || !gMtkDsiSaved) {\n"
+        "        IOLog(\"NativeLegacyDisplay: MT6897 DSI switch skipped (zc=%u dsi=%p/%p saved=%u)\\n\",\n"
+        "              gMtkZcOn ? 1u : 0u, (const void *)gMtkDsi0, (const void *)gMtkDsi1, gMtkDsiSaved ? 1u : 0u);\n"
+        "        return;\n"
+        "    }\n"
+        "    if (gMtkDsiOpLock) IOLockLock(gMtkDsiOpLock);\n"
+        "    if (__atomic_load_n(&gMtkDsiInSleep, __ATOMIC_ACQUIRE) != 0u) {\n"
+        "        mtkDsiExitSleepLocked(\"switch-hz\", targetHz);\n"
+        "        if (gMtkDsiOpLock) IOLockUnlock(gMtkDsiOpLock);\n"
+        "        return;\n"
+        "    }\n"
+        "    const uint32_t perBefore = mtkMeasureRefreshUs();",
+        "NativeLegacyDisplay v20as add mtkDsiEnterSleep/ExitSleep (DCS 0x28/0x10/0x11/0x29) + gMtkDsiOpLock",
+    )
+    fixed_disp = replace_exact(
+        fixed_disp,
+        "    mtkDumpDsiRegs(\"after\");\n"
+        "}",
+        "    mtkDumpDsiRegs(\"after\");\n"
+        "    if (gMtkDsiOpLock) IOLockUnlock(gMtkDsiOpLock);\n"
+        "}\n"
+        "static void mtkStandbyWorker(void *, wait_result_t) {\n"
+        "    uint32_t seenSeq = 0u;\n"
+        "    for (;;) {\n"
+        "        IOLockLock(gMtkStandbyLock);\n"
+        "        while (seenSeq == __atomic_load_n(&gMtkStandbySeq, __ATOMIC_ACQUIRE)) {\n"
+        "            IOLockSleep(gMtkStandbyLock, (void *)&gMtkStandbySeq, THREAD_UNINT);\n"
+        "        }\n"
+        "        seenSeq = __atomic_load_n(&gMtkStandbySeq, __ATOMIC_ACQUIRE);\n"
+        "        const bool wantOff = (__atomic_load_n(&gMtkStandbyWantOff, __ATOMIC_ACQUIRE) != 0u);\n"
+        "        IOLockUnlock(gMtkStandbyLock);\n"
+        "        if (!gMtkZcOn || !gMtkDsiSaved) continue;\n"
+        "        if (wantOff) {\n"
+        "            /* Wait 300ms for final lock fade-out frames to complete at 120Hz before downclocking/sleeping */\n"
+        "            for (uint32_t w = 0u; w < 15u; ++w) {\n"
+        "                if (__atomic_load_n(&gMtkStandbyWantOff, __ATOMIC_ACQUIRE) == 0u) break;\n"
+        "                IOSleep(20);\n"
+        "            }\n"
+        "            if (__atomic_load_n(&gMtkStandbyWantOff, __ATOMIC_ACQUIRE) == 0u) continue;\n"
+        "            const bool useDsiSleep = (__atomic_load_n(&gMtkDsiSleepMode, __ATOMIC_ACQUIRE) != 0u);\n"
+        "            if (useDsiSleep) {\n"
+        "                mtkDsiEnterSleep(\"standby\");\n"
+        "            } else {\n"
+        "                if (__atomic_load_n(&gMtkDsiInSleep, __ATOMIC_ACQUIRE) != 0u) {\n"
+        "                    if (gMtkDsiOpLock) IOLockLock(gMtkDsiOpLock);\n"
+        "                    mtkDsiExitSleepLocked(\"sleep-mode-off\", gMtkDispOff60HzEn ? 60u : gMtkBootTargetHz);\n"
+        "                    if (gMtkDsiOpLock) IOLockUnlock(gMtkDsiOpLock);\n"
+        "                } else if (gMtkDispOff60HzEn && gMtkDsiCurHz > 65u) {\n"
+        "                    mtkSwitchDsiRefresh(60u, 0x15u);\n"
+        "                }\n"
+        "            }\n"
+        "        } else {\n"
+        "            if (__atomic_load_n(&gMtkDsiInSleep, __ATOMIC_ACQUIRE) != 0u) {\n"
+        "                mtkDsiExitSleep(\"standby-wake\");\n"
+        "            } else if (gMtkDsiCurHz < (gMtkBootTargetHz - 5u) || gMtkDsiCurHz > (gMtkBootTargetHz + 5u)) {\n"
+        "                mtkSwitchDsiRefresh(gMtkBootTargetHz, 0x15u);\n"
+        "            }\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+        "extern \"C\" void tb375fc_display_standby_notify(bool off);\n"
+        "extern \"C\" void tb375fc_display_standby_notify(bool off) {\n"
+        "    __atomic_store_n(&native_legacy_panel_off, off ? 1u : 0u, __ATOMIC_RELEASE);\n"
+        "    if (!gMtkStandbyLock) return;\n"
+        "    IOLockLock(gMtkStandbyLock);\n"
+        "    __atomic_store_n(&gMtkStandbyWantOff, off ? 1u : 0u, __ATOMIC_RELEASE);\n"
+        "    __atomic_add_fetch(&gMtkStandbySeq, 1u, __ATOMIC_ACQ_REL);\n"
+        "    IOLockWakeup(gMtkStandbyLock, (void *)&gMtkStandbySeq, false);\n"
+        "    IOLockUnlock(gMtkStandbyLock);\n"
+        "}\n"
+        "extern \"C\" void tb375fc_dsi_set_sleep_mode(uint32_t on);\n"
+        "extern \"C\" void tb375fc_dsi_set_sleep_mode(uint32_t on) {\n"
+        "    const uint32_t en = (on != 0u) ? 1u : 0u;\n"
+        "    __atomic_store_n(&gMtkDsiSleepMode, en, __ATOMIC_RELEASE);\n"
+        "    IOLog(\"NativeLegacyDisplay: [dsi-sleep] mode -> %u (panel_off=%u in_sleep=%u curHz=%u)\\n\",\n"
+        "          en, (unsigned)__atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE),\n"
+        "          (unsigned)__atomic_load_n(&gMtkDsiInSleep, __ATOMIC_ACQUIRE), gMtkDsiCurHz);\n"
+        "    if (gMtkStandbyLock && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u) {\n"
+        "        IOLockLock(gMtkStandbyLock);\n"
+        "        __atomic_add_fetch(&gMtkStandbySeq, 1u, __ATOMIC_ACQ_REL);\n"
+        "        IOLockWakeup(gMtkStandbyLock, (void *)&gMtkStandbySeq, false);\n"
+        "        IOLockUnlock(gMtkStandbyLock);\n"
+        "    }\n"
+        "}",
+        "NativeLegacyDisplay v20as mtkStandbyWorker + tb375fc_display_standby_notify + tb375fc_dsi_set_sleep_mode",
+    )
+    fixed_disp = replace_exact(
+        fixed_disp,
+        "    if (!gMtkZcLock) gMtkZcLock = IOLockAlloc();\n"
+        "    mtkProbeVblankSource();\n"
+        "    gMtkZcOn = true;\n"
+        "    gMtkDirectBoot = true;\n"
+        "    gMtkShownSlot = -1;\n"
+        "    gMtkPendingSlot = -1;\n"
+        "    /* Run 33g: auto-switch dual-DSI NT36532 panel from 144Hz -> native 120Hz at boot\n"
+        "     * (expands H-blanking 2.6x for AP500U/AP501U WGP stylus + 1:1 iPadOS ProMotion match;\n"
+        "     * pass dsi-144hz=1 to keep 144Hz or toggle live via @@TB375FC_DSI:2/6/4@@). */\n"
+        "    unsigned dsi144 = 0u;\n"
+        "    PE_parse_boot_argn(\"dsi-144hz\", &dsi144, sizeof(dsi144));\n"
+        "    if (dsi144 == 0u && gMtkDsiSaved) {\n"
+        "        mtkSwitchDsiRefresh(120u, 0x15u);\n"
+        "    }",
+        "    if (!gMtkZcLock) gMtkZcLock = IOLockAlloc();\n"
+        "    if (!gMtkDsiOpLock) gMtkDsiOpLock = IOLockAlloc();\n"
+        "    if (!gMtkStandbyLock) gMtkStandbyLock = IOLockAlloc();\n"
+        "    unsigned off60Arg = 1u;\n"
+        "    PE_parse_boot_argn(\"disp-off-60hz\", &off60Arg, sizeof(off60Arg));\n"
+        "    gMtkDispOff60HzEn = (off60Arg != 0u) ? 1u : 0u;\n"
+        "    unsigned dsiSlpArg = 1u;\n"
+        "    PE_parse_boot_argn(\"dsi-sleep\", &dsiSlpArg, sizeof(dsiSlpArg));\n"
+        "    __atomic_store_n(&gMtkDsiSleepMode, (dsiSlpArg != 0u) ? 1u : 0u, __ATOMIC_RELEASE);\n"
+        "    if (!gMtkStandbyInit && gMtkStandbyLock) {\n"
+        "        gMtkStandbyInit = true;\n"
+        "        thread_t sth = nullptr;\n"
+        "        if (kernel_thread_start(mtkStandbyWorker, nullptr, &sth) == KERN_SUCCESS && sth) {\n"
+        "            thread_deallocate(sth);\n"
+        "        }\n"
+        "    }\n"
+        "    mtkProbeVblankSource();\n"
+        "    gMtkZcOn = true;\n"
+        "    gMtkDirectBoot = true;\n"
+        "    gMtkShownSlot = -1;\n"
+        "    gMtkPendingSlot = -1;\n"
+        "    /* Run 33g: auto-switch dual-DSI NT36532 panel from 144Hz -> native 120Hz at boot\n"
+        "     * (expands H-blanking 2.6x for AP500U/AP501U WGP stylus + 1:1 iPadOS ProMotion match;\n"
+        "     * pass dsi-144hz=1 to keep 144Hz or toggle live via @@TB375FC_DSI:2/6/4@@). */\n"
+        "    unsigned dsi144 = 0u;\n"
+        "    PE_parse_boot_argn(\"dsi-144hz\", &dsi144, sizeof(dsi144));\n"
+        "    gMtkBootTargetHz = (dsi144 != 0u) ? 144u : 120u;\n"
+        "    IOLog(\"NativeLegacyDisplay: [standby] disp-off-60hz=%u dsi-sleep=%u bootTargetHz=%u\\n\",\n"
+        "          gMtkDispOff60HzEn, (unsigned)gMtkDsiSleepMode, gMtkBootTargetHz);\n"
+        "    if (dsi144 == 0u && gMtkDsiSaved) {\n"
+        "        mtkSwitchDsiRefresh(120u, 0x15u);\n"
+        "    }",
+        "NativeLegacyDisplay v20as init standby locks, boot-args disp-off-60hz=1 & dsi-sleep=0, start mtkStandbyWorker",
+    )
+    fixed_disp = replace_exact(
+        fixed_disp,
+        "        if(status==kIOReturnSuccess){\n"
+        "            if(ordinal==1){\n"
+        "                gBlitPrevMode = -1;\n"
+        "                armVsync();\n"
+        "                tb375fc_backlight_display_power(true);\n"
+        "            }else{\n"
+        "                tb375fc_backlight_display_power(false);\n"
+        "            }\n"
+        "        }",
+        "        if(status==kIOReturnSuccess){\n"
+        "            __atomic_store_n(&native_legacy_panel_off, (ordinal == 0) ? 1u : 0u, __ATOMIC_RELEASE);\n"
+        "            if(ordinal==1){\n"
+        "                gBlitPrevMode = -1;\n"
+        "                armVsync();\n"
+        "                tb375fc_backlight_display_power(true);\n"
+        "            }else{\n"
+        "                tb375fc_backlight_display_power(false);\n"
+        "            }\n"
+        "        }",
+        "NativeLegacyDisplay v20as update native_legacy_panel_off in setPowerState",
+    )
     # v20aq: iPadOS 27 (24A446) backboardd never registers legacy vsync clients on kLegacyVsyncClients (0x1ab8)
     # and 24A446 IOMobileFramebufferLegacy has no macOS SupportRelbufInfoCb/doSwapInfoNotify; real 120Hz pacing
     # is driven by getRefreshAttributes + 64-frame PeriodEstimator + mtkWaitVblank (60us catch window, 15us poll).
@@ -3748,6 +4416,69 @@ def main():
         "\tDTRACE_PROC1(exec, uintptr_t, excpath);",
         "kern_exec.c v20am suppress DockFolderViewService Home-exit SIGSEGV/Corpse storm",
     )
+    # v20as: Port UniXNU#366 locationd AB-BA deadlock fix (inject OS_ACTIVITY_MODE=off for
+    # /usr/libexec/locationd unless already present in envv[]; locationd-state-fix=1 default,
+    # 0 disables; active on iPadOS 27 without #if XNU_TARGET_OS_OSX).
+    fixed_kexec = replace_exact(
+        fixed_kexec,
+        "\t\timgp->ip_argspace -= new_ptr_size; /* to hold envv[] entry */\n"
+        "\t\timgp->ip_envc++;\n"
+        "\t}\n"
+        "\n"
+        "\t/* Save space for envv[] NULL terminator */",
+        "\t\timgp->ip_argspace -= new_ptr_size; /* to hold envv[] entry */\n"
+        "\t\timgp->ip_envc++;\n"
+        "\t}\n"
+        "\n"
+        "\t/*\n"
+        "\t * v20as (UniXNU#366): Prevent locationd AB-BA deadlock between main-thread\n"
+        "\t * SCNetworkReachability (reachPerformAndUnlock -> CLDispatchSilo sync) and\n"
+        "\t * libsystem_trace os_state state dumps (locationd-state-fix=1 default; 0 disables).\n"
+        "\t */\n"
+        "\t{\n"
+        "\t\tstatic const char kLocdArg[] __attribute__((section(\"__DATA_CONST,__const\"))) = \"locationd-state-fix\";\n"
+        "\t\tstatic const char kLocdPath[] __attribute__((section(\"__DATA_CONST,__const\"))) = \"/usr/libexec/locationd\";\n"
+        "\t\tstatic const char kLocdEnv[] __attribute__((section(\"__DATA_CONST,__const\"))) = \"OS_ACTIVITY_MODE=off\";\n"
+        "\t\tstatic int locd_fix_enabled = -1;\n"
+        "\t\tconst char *exec_path = imgp->ip_strings ? (imgp->ip_strings + strlen(EXECUTABLE_KEY)) : NULL;\n"
+        "\t\tif (exec_path != NULL && strcmp(exec_path, kLocdPath) == 0) {\n"
+        "\t\t\tint enabled = __atomic_load_n(&locd_fix_enabled, __ATOMIC_RELAXED);\n"
+        "\t\t\tif (enabled < 0) {\n"
+        "\t\t\t\tint v = 1;\n"
+        "\t\t\t\tPE_parse_boot_argn(kLocdArg, &v, sizeof(v));\n"
+        "\t\t\t\tenabled = (v != 0) ? 1 : 0;\n"
+        "\t\t\t\t__atomic_store_n(&locd_fix_enabled, enabled, __ATOMIC_RELAXED);\n"
+        "\t\t\t}\n"
+        "\t\t\tif (enabled != 0) {\n"
+        "\t\t\t\tconst size_t key_len = sizeof(\"OS_ACTIVITY_MODE=\") - 1;\n"
+        "\t\t\t\tbool has_env = false;\n"
+        "\t\t\t\tfor (const char *cur = imgp->ip_endargv; cur < imgp->ip_strendp;) {\n"
+        "\t\t\t\t\tsize_t slen = strlen(cur);\n"
+        "\t\t\t\t\tif (strncmp(cur, kLocdEnv, key_len) == 0) {\n"
+        "\t\t\t\t\t\thas_env = true;\n"
+        "\t\t\t\t\t\tbreak;\n"
+        "\t\t\t\t\t}\n"
+        "\t\t\t\t\tcur += slen + 1;\n"
+        "\t\t\t\t}\n"
+        "\t\t\t\tif (!has_env) {\n"
+        "\t\t\t\t\terror = exec_add_user_string(imgp, CAST_USER_ADDR_T(kLocdEnv), UIO_SYSSPACE, TRUE);\n"
+        "\t\t\t\t\tif (error) {\n"
+        "\t\t\t\t\t\tgoto bad;\n"
+        "\t\t\t\t\t}\n"
+        "\t\t\t\t\tif (imgp->ip_argspace < new_ptr_size) {\n"
+        "\t\t\t\t\t\terror = E2BIG;\n"
+        "\t\t\t\t\t\tgoto bad;\n"
+        "\t\t\t\t\t}\n"
+        "\t\t\t\t\timgp->ip_argspace -= new_ptr_size;\n"
+        "\t\t\t\t\timgp->ip_envc++;\n"
+        "\t\t\t\t}\n"
+        "\t\t\t}\n"
+        "\t\t}\n"
+        "\t}\n"
+        "\n"
+        "\t/* Save space for envv[] NULL terminator */",
+        "kern_exec.c v20as port UniXNU#366 locationd OS_ACTIVITY_MODE=off deadlock fix",
+    )
     kexec_src = KDRV_DIR / "kern_exec.c"
     kexec_src.write_text(fixed_kexec)
     kexec_obj = KDRV_DIR / "kern_exec.o"
@@ -3806,8 +4537,77 @@ def main():
         "extern void delay_for_interval(uint32_t interval, uint32_t scale_factor);\n"
         "extern int sysctl_thread_bind_cpuid(int cpuid);\n"
         "extern int cpu_number(void);\n"
+        "extern volatile uint32_t gTb375fcDisplayOff __attribute__((weak));\n"
         "}",
-        "Tb375fcWifiEngine declare delay_for_interval + sysctl_thread_bind_cpuid + cpu_number",
+        "Tb375fcWifiEngine declare delay_for_interval + sysctl_thread_bind_cpuid + cpu_number + weak gTb375fcDisplayOff",
+    )
+    fixed_weng = replace_exact(
+        fixed_weng,
+        "    bool      rx_thread_running;\n",
+        "    bool      rx_thread_running;\n"
+        "    volatile uint64_t last_activity_ms;\n"
+        "    uint32_t rx_wake_flag;\n",
+        "Tb375fcWifiEngine v20as add last_activity_ms and rx_wake_flag to WifiState",
+    )
+    fixed_weng = replace_exact(
+        fixed_weng,
+        "static bool wf_tx15_submit(const void *pkt, uint32_t len) {\n"
+        "    if (!g_wf.initialized || !pkt || len == 0 || len > WF_TX15_BUF_STRIDE) return false;\n"
+        "    IOLockLock(g_wf.tx_lock);\n"
+        "    uint32_t idx = g_wf.tx15_cidx;\n"
+        "    uint32_t buf_off = DMA_OFF_TX15_BUFS + idx * WF_TX15_BUF_STRIDE;\n"
+        "    io_copy_to(wf_dma_va(buf_off), pkt, len, g_cs.dma_pool.is_wc);\n"
+        "    wf_write_desc(DMA_OFF_TX15_RING, idx, wf_dma_pa(buf_off), len, true);\n"
+        "    g_wf.tx15_cidx = (idx + 1U) % WF_TX15_SZ;\n"
+        "    cs_w32(g_cs.connsys.va, OFF_WFDMA0_TX15 + 0x8U, g_wf.tx15_cidx);\n"
+        "    IOLockUnlock(g_wf.tx_lock);\n"
+        "    return true;\n"
+        "}",
+        "static inline void wf_wake_poller(void) {\n"
+        "    __atomic_store_n(&g_wf.last_activity_ms, wf_continuous_ms(), __ATOMIC_RELEASE);\n"
+        "    __atomic_store_n(&g_wf.rx_wake_flag, 1U, __ATOMIC_RELEASE);\n"
+        "    thread_wakeup(reinterpret_cast<event_t>(&g_wf.rx_wake_flag));\n"
+        "}\n\n"
+        "static void wf_wait_poller_ms(uint32_t ms) {\n"
+        "    if (__atomic_exchange_n(&g_wf.rx_wake_flag, 0U, __ATOMIC_ACQ_REL) != 0U) return;\n"
+        "    uint64_t deadline = 0ULL;\n"
+        "    clock_interval_to_deadline(ms, kMillisecondScale, &deadline);\n"
+        "    assert_wait_deadline(reinterpret_cast<event_t>(&g_wf.rx_wake_flag), THREAD_UNINT, deadline);\n"
+        "    if (__atomic_exchange_n(&g_wf.rx_wake_flag, 0U, __ATOMIC_ACQ_REL) != 0U) {\n"
+        "        clear_wait(current_thread(), THREAD_AWAKENED);\n"
+        "    } else {\n"
+        "        thread_block(THREAD_CONTINUE_NULL);\n"
+        "    }\n"
+        "}\n\n"
+        "static bool wf_tx15_submit(const void *pkt, uint32_t len) {\n"
+        "    if (!g_wf.initialized || !pkt || len == 0 || len > WF_TX15_BUF_STRIDE) return false;\n"
+        "    IOLockLock(g_wf.tx_lock);\n"
+        "    uint32_t idx = g_wf.tx15_cidx;\n"
+        "    uint32_t buf_off = DMA_OFF_TX15_BUFS + idx * WF_TX15_BUF_STRIDE;\n"
+        "    io_copy_to(wf_dma_va(buf_off), pkt, len, g_cs.dma_pool.is_wc);\n"
+        "    wf_write_desc(DMA_OFF_TX15_RING, idx, wf_dma_pa(buf_off), len, true);\n"
+        "    g_wf.tx15_cidx = (idx + 1U) % WF_TX15_SZ;\n"
+        "    cs_w32(g_cs.connsys.va, OFF_WFDMA0_TX15 + 0x8U, g_wf.tx15_cidx);\n"
+        "    IOLockUnlock(g_wf.tx_lock);\n"
+        "    wf_wake_poller();\n"
+        "    return true;\n"
+        "}",
+        "Tb375fcWifiEngine v20as add wf_wake_poller/wf_wait_poller_ms and wake on TX15",
+    )
+    fixed_weng = replace_exact(
+        fixed_weng,
+        "    IOLockUnlock(g_wf.tx_lock);\n"
+        "    return 0;\n"
+        "}\n"
+        "\n"
+        "static int wf_eth_tx_bridge_cb(",
+        "    IOLockUnlock(g_wf.tx_lock);\n"
+        "    wf_wake_poller();\n"
+        "    return 0;\n"
+        "}\n"
+        "\n"
+        "static int wf_eth_tx_bridge_cb(",
+        "Tb375fcWifiEngine v20as wake RX poller immediately on TX0",
     )
     fixed_weng = replace_exact(
         fixed_weng,
@@ -3912,6 +4712,7 @@ def main():
         "            g_cs.dma_pool_cached.va ? 1 : 0, WF_TX0_SZ, WF_RX0_SZ, WF_RX3_SZ, c0, cpu_number(), brc);\n"
         "    uint32_t burstTail = 0U;\n"
         "    uint32_t idleTicks = 0U;\n"
+        "    __atomic_store_n(&g_wf.last_activity_ms, wf_continuous_ms(), __ATOMIC_RELEASE);\n"
         "    while (g_wf.rx_thread_running) {\n"
         "        uint32_t work = 0;\n"
         "        work += wf_drain_rx_ring(OFF_WFDMA0_RX2, DMA_OFF_RX2_RING, DMA_OFF_RX2_BUFS, WF_RX2_SZ, &g_wf.rx2_idx, 2U, g_wf.rx_tmp_buf);\n"
@@ -3923,17 +4724,27 @@ def main():
         "        if (work > 0U) {\n"
         "            burstTail = 4U;\n"
         "            idleTicks = 0U;\n"
+        "            __atomic_store_n(&g_wf.last_activity_ms, wf_continuous_ms(), __ATOMIC_RELEASE);\n"
         "        } else if (burstTail > 0U) {\n"
         "            burstTail--;\n"
         "            delay_for_interval(150u, 1000u);\n"
         "        } else {\n"
-        "            if (idleTicks <= 20U) idleTicks++;\n"
-        "            IOSleep((idleTicks > 20U) ? 3U : 1U);\n"
+        "            const uint64_t now_ms = wf_continuous_ms();\n"
+        "            const uint64_t last_ms = __atomic_load_n(&g_wf.last_activity_ms, __ATOMIC_ACQUIRE);\n"
+        "            const bool dispOff = (&gTb375fcDisplayOff != nullptr &&\n"
+        "                                  __atomic_load_n(&gTb375fcDisplayOff, __ATOMIC_ACQUIRE) != 0u);\n"
+        "            if (last_ms != 0ULL && now_ms <= last_ms + 1000ULL) {\n"
+        "                if (idleTicks <= 20U) idleTicks++;\n"
+        "                wf_wait_poller_ms((idleTicks > 20U) ? 3U : 1U);\n"
+        "            } else {\n"
+        "                idleTicks = 21U;\n"
+        "                wf_wait_poller_ms(dispOff ? 60U : 15U);\n"
+        "            }\n"
         "        }\n"
         "    }\n"
         "    (void)thread_terminate(current_thread());\n"
         "}",
-        "Tb375fcWifiEngine v20ak E-core cpu1 bind + sleeping tail + idle backoff in wf_rx_poller_thread",
+        "Tb375fcWifiEngine v20as adaptive idle backoff (1-3ms active, 15ms screen-ON quiet, 60ms screen-OFF) + instant TX wake",
     )
     fixed_weng = replace_exact(
         fixed_weng,
@@ -4488,6 +5299,22 @@ def main():
         "    }",
         "Tb375fcWifiNet add kBeaconScanCache(390) and 30s stale scan filter",
     )
+    fixed_wifinet = replace_exact(
+        fixed_wifinet,
+        "extern void kprintf(const char *fmt, ...);\n}",
+        "extern void kprintf(const char *fmt, ...);\n"
+        "extern volatile uint32_t gTb375fcDisplayOff __attribute__((weak));\n}",
+        "Tb375fcWifiNet v20as declare weak gTb375fcDisplayOff",
+    )
+    fixed_wifinet = replace_exact(
+        fixed_wifinet,
+        "        if (tick <= 24) logIOKitBusy(quietSeen);\n"
+        "        if (!gIf) continue;",
+        "        if (tick <= 24) logIOKitBusy(quietSeen);\n"
+        "        if (&gTb375fcDisplayOff != nullptr && __atomic_load_n(&gTb375fcDisplayOff, __ATOMIC_ACQUIRE) != 0u) continue;\n"
+        "        if (!gIf) continue;",
+        "Tb375fcWifiNet v20as skip 5s wifiTrafficWatch kprintf while display is OFF",
+    )
     wn_src = wifi_iso / "Tb375fcWifiNet.cpp"
     wn_src.write_text(fixed_wifinet)
     wn_crec = json.JSONDecoder().raw_decode((s4.OBJ_DIR / "iokit/DEVELOPMENT/IOPlatformExpert.cpo.json").read_text())[0]
@@ -4735,6 +5562,67 @@ def main():
         "    beif_ack_sw_irq();",
         "Tb375fcBluetooth v20i ensure bgf_ensure_drv_own in beif_recv",
     )
+    fixed_bt = replace_exact(
+        fixed_bt,
+        "void tb375fc_bluetooth_probe(void);\n}",
+        "void tb375fc_bluetooth_probe(void);\n"
+        "extern volatile uint32_t gTb375fcDisplayOff __attribute__((weak));\n}",
+        "Tb375fcBluetooth v20as declare weak gTb375fcDisplayOff",
+    )
+    fixed_bt = replace_exact(
+        fixed_bt,
+        "    bool prev_active = false;\n"
+        "    uint64_t next_stat = now_ns() + 10000000000ULL;",
+        "    bool prev_active = false;\n"
+        "    uint64_t last_activity_ns = now_ns();\n"
+        "    uint64_t next_stat = now_ns() + 10000000000ULL;",
+        "Tb375fcBluetooth v20as track last_activity_ns in bt_worker",
+    )
+    fixed_bt = replace_exact(
+        fixed_bt,
+        "        uint64_t t = now_ns();\n"
+        "        if (t >= next_stat) {\n"
+        "            kprintf(\"[tb375fc-bt] stat: pwr=%u active=%u tx=%lluB(%u) rx=%lluB(%u) act=[%u,%u,%u,%u]\\n\",\n"
+        "                    g_bt.powered ? 1U : 0U, qbt_transport_active() ? 1U : 0U,\n"
+        "                    g_bt.tx_bytes, g_bt.tx_pkts, g_bt.rx_bytes, g_bt.rx_pkts,\n"
+        "                    qbt_transport_activity[0], qbt_transport_activity[1],\n"
+        "                    qbt_transport_activity[2], qbt_transport_activity[3]);\n"
+        "            next_stat = t + 10000000000ULL;\n"
+        "        }\n"
+        "\n"
+        "        if (busy) {\n"
+        "            thread_yield_to_preemption();\n"
+        "        } else {\n"
+        "            bt_wait_ms(qbt_transport_active() ? 2U : 10U);\n"
+        "        }",
+        "        uint64_t t = now_ns();\n"
+        "        if (busy || req != 0U) last_activity_ns = t;\n"
+        "        const bool dispOff = (&gTb375fcDisplayOff != nullptr &&\n"
+        "                              __atomic_load_n(&gTb375fcDisplayOff, __ATOMIC_ACQUIRE) != 0u);\n"
+        "        if (t >= next_stat) {\n"
+        "            if (!dispOff) {\n"
+        "                kprintf(\"[tb375fc-bt] stat: pwr=%u active=%u tx=%lluB(%u) rx=%lluB(%u) act=[%u,%u,%u,%u]\\n\",\n"
+        "                        g_bt.powered ? 1U : 0U, qbt_transport_active() ? 1U : 0U,\n"
+        "                        g_bt.tx_bytes, g_bt.tx_pkts, g_bt.rx_bytes, g_bt.rx_pkts,\n"
+        "                        qbt_transport_activity[0], qbt_transport_activity[1],\n"
+        "                        qbt_transport_activity[2], qbt_transport_activity[3]);\n"
+        "            }\n"
+        "            next_stat = t + (dispOff ? 60000000000ULL : 10000000000ULL);\n"
+        "        }\n"
+        "\n"
+        "        if (busy) {\n"
+        "            thread_yield_to_preemption();\n"
+        "        } else {\n"
+        "            uint32_t wait_ms;\n"
+        "            if (qbt_transport_active() != 0 && t <= last_activity_ns + 500000000ULL) {\n"
+        "                wait_ms = 2U;\n"
+        "            } else {\n"
+        "                wait_ms = dispOff ? 60U : 15U;\n"
+        "            }\n"
+        "            bt_wait_ms(wait_ms);\n"
+        "        }",
+        "Tb375fcBluetooth v20as adaptive idle backoff (2ms active <500ms, 15ms screen-ON idle, 60ms screen-OFF)",
+    )
     bt_src = KDRV_DIR / "Tb375fcBluetooth.cpp"
     bt_src.write_text(fixed_bt)
     bt_o = KDRV_DIR / "Tb375fcBluetooth.o"
@@ -4966,6 +5854,206 @@ def main():
         "    }",
         "Tb375fcBacklight v20i writePwmDuty before note_ui_activity + 1500ms wake guard",
     )
+    # v20as: Probe dual @0x36 LCD backlight ICs (i2c13 & i2c3) once at start(), add safe opt-in
+    # bl-i2c-off (default 0 until live register dump confirms IC layout), and call weak
+    # tb375fc_display_standby_notify(bool off) on duty==0 / duty>0 transitions!
+    fixed_bl = replace_exact(
+        fixed_bl,
+        "extern \"C\" {\n"
+        "volatile uint32_t gTb375fcDisplayOff = 0u;\n"
+        "void tb375fc_mali_note_ui_activity(void);\n"
+        "void tb375fc_mali_note_display_power(bool on) __attribute__((weak));\n"
+        "}",
+        "extern \"C\" {\n"
+        "volatile uint32_t gTb375fcDisplayOff = 0u;\n"
+        "void tb375fc_mali_note_ui_activity(void);\n"
+        "void tb375fc_mali_note_display_power(bool on) __attribute__((weak));\n"
+        "void tb375fc_display_standby_notify(bool off) __attribute__((weak));\n"
+        "}\n"
+        "static uint32_t gBlI2cOffEn = 0u;\n"
+        "static uint32_t gBlI2cRegArg = 0xFFu;\n"
+        "static uint32_t gBlI2cMaskArg = 0x00u;\n"
+        "static IOLock *gBlI2cLock = nullptr;\n"
+        "struct BlI2cBusState {\n"
+        "    const char *tag;\n"
+        "    IOMemoryMap *map;\n"
+        "    volatile uint8_t *va;\n"
+        "    bool probedOk;\n"
+        "    uint8_t regs[32];\n"
+        "    uint8_t ctrlReg;\n"
+        "    uint8_t ctrlMask;\n"
+        "    uint8_t savedVal;\n"
+        "    bool isOff;\n"
+        "};\n"
+        "static BlI2cBusState gBlI2cBus[2] = {};",
+        "Tb375fcBacklight v20as declare weak tb375fc_display_standby_notify + bl-i2c-off state",
+    )
+    fixed_bl = replace_exact(
+        fixed_bl,
+        "static void probeI2cBacklightBus(const char *tag, uint64_t phys) {\n"
+        "    IODeviceMemory *mem = IODeviceMemory::withRange(phys, 0x1000ULL);\n"
+        "    IOMemoryMap *map = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;\n"
+        "    OSSafeReleaseNULL(mem);\n"
+        "    if (!map) {\n"
+        "        IOLog(\"Tb375fcBacklight: %s map failed\\n\", tag);\n"
+        "        return;\n"
+        "    }\n"
+        "    volatile uint8_t *va = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());\n"
+        "    uint8_t regs[16] = {};\n"
+        "    int ok = 0, firstRc = 0;\n"
+        "    for (uint8_t r = 0; r < 16u; ++r) {\n"
+        "        int rc = mtkI2cReadReg(va, kBlI2cSlave, r, &regs[r]);\n"
+        "        if (rc == 0) {\n"
+        "            ok++;\n"
+        "        } else if (r == 0) {\n"
+        "            firstRc = rc;\n"
+        "            break;\n"
+        "        }\n"
+        "    }\n"
+        "    if (ok > 0) {\n"
+        "        IOLog(\"Tb375fcBacklight: %s@0x%02x ok=%d regs[0..15]=%02x %02x %02x %02x %02x %02x %02x %02x | %02x %02x %02x %02x %02x %02x %02x %02x\\n\",\n"
+        "              tag, kBlI2cSlave, ok,\n"
+        "              regs[0], regs[1], regs[2], regs[3], regs[4], regs[5], regs[6], regs[7],\n"
+        "              regs[8], regs[9], regs[10], regs[11], regs[12], regs[13], regs[14], regs[15]);\n"
+        "    } else {\n"
+        "        IOLog(\"Tb375fcBacklight: %s@0x%02x probe rc=%d (no ack/timeout)\\n\", tag, kBlI2cSlave, firstRc);\n"
+        "    }\n"
+        "    map->release();\n"
+        "}",
+        "static int mtkI2cWriteReg(volatile uint8_t *base, uint8_t slave7, uint8_t reg, uint8_t val) {\n"
+        "    if (!base) return -3;\n"
+        "    i2cWr16(base, 0x08u, 0u);\n"
+        "    i2cWr16(base, 0x0Cu, 0x01FFu);\n"
+        "    i2cWr16(base, 0x38u, 0x0001u);\n"
+        "    i2cWr16(base, 0x10u, 0x0028u); // ACKERR_DET | CLK_EXT_EN\n"
+        "    i2cWr16(base, 0x94u, (uint16_t)(slave7 << 1));\n"
+        "    i2cWr16(base, 0x14u, 2u);\n"
+        "    i2cWr16(base, 0x44u, 0u);\n"
+        "    i2cWr16(base, 0x18u, 1u);\n"
+        "    i2cWr8(base, 0x00u, reg);\n"
+        "    i2cWr8(base, 0x00u, val);\n"
+        "    i2cWr16(base, 0x24u, 0x0001u);\n"
+        "    for (int i = 0; i < 400; ++i) {\n"
+        "        uint16_t st = i2cRd16(base, 0x0Cu);\n"
+        "        if (st & 0x000Fu) {\n"
+        "            i2cWr16(base, 0x0Cu, 0x01FFu);\n"
+        "            return (st & 0x000Eu) ? -1 : 0;\n"
+        "        }\n"
+        "        IODelay(10);\n"
+        "    }\n"
+        "    i2cWr16(base, 0x0Cu, 0x01FFu);\n"
+        "    return -2;\n"
+        "}\n"
+        "static void probeI2cBacklightBus(const char *tag, uint64_t phys, int slotIdx = -1) {\n"
+        "    IODeviceMemory *mem = IODeviceMemory::withRange(phys, 0x1000ULL);\n"
+        "    IOMemoryMap *map = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;\n"
+        "    OSSafeReleaseNULL(mem);\n"
+        "    if (!map) {\n"
+        "        IOLog(\"Tb375fcBacklight: %s map failed\\n\", tag);\n"
+        "        return;\n"
+        "    }\n"
+        "    volatile uint8_t *va = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());\n"
+        "    uint8_t regs[32] = {};\n"
+        "    int ok = 0, firstRc = 0;\n"
+        "    for (uint8_t r = 0; r < 32u; ++r) {\n"
+        "        int rc = mtkI2cReadReg(va, kBlI2cSlave, r, &regs[r]);\n"
+        "        if (rc == 0) {\n"
+        "            ok++;\n"
+        "        } else if (r == 0) {\n"
+        "            firstRc = rc;\n"
+        "            break;\n"
+        "        }\n"
+        "    }\n"
+        "    if (ok > 0) {\n"
+        "        IOLog(\"Tb375fcBacklight: %s@0x%02x ok=%d regs[0..15]=%02x %02x %02x %02x %02x %02x %02x %02x | %02x %02x %02x %02x %02x %02x %02x %02x\\n\",\n"
+        "              tag, kBlI2cSlave, ok,\n"
+        "              regs[0], regs[1], regs[2], regs[3], regs[4], regs[5], regs[6], regs[7],\n"
+        "              regs[8], regs[9], regs[10], regs[11], regs[12], regs[13], regs[14], regs[15]);\n"
+        "        IOLog(\"Tb375fcBacklight: %s@0x%02x regs[16..31]=%02x %02x %02x %02x %02x %02x %02x %02x | %02x %02x %02x %02x %02x %02x %02x %02x\\n\",\n"
+        "              tag, kBlI2cSlave,\n"
+        "              regs[16], regs[17], regs[18], regs[19], regs[20], regs[21], regs[22], regs[23],\n"
+        "              regs[24], regs[25], regs[26], regs[27], regs[28], regs[29], regs[30], regs[31]);\n"
+        "        if (gBlI2cOffEn != 0u && slotIdx >= 0 && slotIdx < 2 && ok >= 4) {\n"
+        "            BlI2cBusState &bs = gBlI2cBus[slotIdx];\n"
+        "            bs.tag = tag;\n"
+        "            bs.map = map;\n"
+        "            bs.va  = va;\n"
+        "            memcpy(bs.regs, regs, sizeof(regs));\n"
+        "            if (gBlI2cRegArg < 32u && gBlI2cMaskArg != 0u) {\n"
+        "                bs.ctrlReg  = (uint8_t)gBlI2cRegArg;\n"
+        "                bs.ctrlMask = (uint8_t)gBlI2cMaskArg;\n"
+        "            } else if ((regs[0] == 0x18u || regs[0] == 0x19u) && (regs[2] & 0x01u)) {\n"
+        "                bs.ctrlReg = 0x02u; bs.ctrlMask = 0x01u; /* KTD3136/KTD3137 enable bit */\n"
+        "            } else if ((regs[0x01u] & 0x01u) && regs[0x00u] == 0x00u) {\n"
+        "                bs.ctrlReg = 0x01u; bs.ctrlMask = 0x01u;\n"
+        "            } else {\n"
+        "                bs.ctrlReg = 0xFFu; bs.ctrlMask = 0x00u;\n"
+        "            }\n"
+        "            if (bs.ctrlReg < 32u && bs.ctrlMask != 0u) {\n"
+        "                bs.savedVal = regs[bs.ctrlReg];\n"
+        "                bs.probedOk = true;\n"
+        "                IOLog(\"Tb375fcBacklight: [bl-i2c-off] armed %s reg=0x%02x mask=0x%02x saved=0x%02x\\n\",\n"
+        "                      tag, bs.ctrlReg, bs.ctrlMask, bs.savedVal);\n"
+        "                return; /* keep map retained for opt-in bl-i2c-off=1 */\n"
+        "            }\n"
+        "        }\n"
+        "    } else {\n"
+        "        IOLog(\"Tb375fcBacklight: %s@0x%02x probe rc=%d (no ack/timeout)\\n\", tag, kBlI2cSlave, firstRc);\n"
+        "    }\n"
+        "    map->release();\n"
+        "}\n"
+        "static void blI2cSetPower(bool on) {\n"
+        "    if (gBlI2cOffEn == 0u || !gBlI2cLock) return;\n"
+        "    IOLockLock(gBlI2cLock);\n"
+        "    for (int i = 0; i < 2; ++i) {\n"
+        "        BlI2cBusState &bs = gBlI2cBus[i];\n"
+        "        if (!bs.probedOk || !bs.va) continue;\n"
+        "        if (!on && !bs.isOff) {\n"
+        "            uint8_t offVal = (uint8_t)(bs.savedVal & ~bs.ctrlMask);\n"
+        "            int rc = mtkI2cWriteReg(bs.va, kBlI2cSlave, bs.ctrlReg, offVal);\n"
+        "            bs.isOff = true;\n"
+        "            IOLog(\"Tb375fcBacklight: [bl-i2c-off] %s reg[0x%02x] 0x%02x->0x%02x rc=%d\\n\",\n"
+        "                  bs.tag, bs.ctrlReg, bs.savedVal, offVal, rc);\n"
+        "        } else if (on && bs.isOff) {\n"
+        "            int rc = mtkI2cWriteReg(bs.va, kBlI2cSlave, bs.ctrlReg, bs.savedVal);\n"
+        "            bs.isOff = false;\n"
+        "            IOLog(\"Tb375fcBacklight: [bl-i2c-off] %s reg[0x%02x] restore 0x%02x rc=%d\\n\",\n"
+        "                  bs.tag, bs.ctrlReg, bs.savedVal, rc);\n"
+        "        }\n"
+        "    }\n"
+        "    IOLockUnlock(gBlI2cLock);\n"
+        "}",
+        "Tb375fcBacklight v20as probe @0x36 dual BL ICs + opt-in bl-i2c-off support",
+    )
+    fixed_bl = replace_exact(
+        fixed_bl,
+        "    if (wasOff != ((duty == 0u) ? 1u : 0u) && tb375fc_mali_note_display_power) {\n"
+        "        tb375fc_mali_note_display_power(duty != 0u);\n"
+        "    }",
+        "    if (wasOff != ((duty == 0u) ? 1u : 0u)) {\n"
+        "        const bool nowOff = (duty == 0u);\n"
+        "        if (gBlI2cOffEn != 0u) blI2cSetPower(!nowOff);\n"
+        "        if (tb375fc_mali_note_display_power) tb375fc_mali_note_display_power(!nowOff);\n"
+        "        if (tb375fc_display_standby_notify) tb375fc_display_standby_notify(nowOff);\n"
+        "    }",
+        "Tb375fcBacklight v20as notify display standby and opt-in bl-i2c-off on duty 0<->nonzero",
+    )
+    fixed_bl = replace_exact(
+        fixed_bl,
+        "        publishCalibration();\n"
+        "        publishParameters(initialDuty);\n"
+        "        registerService();",
+        "        if (!gBlI2cLock) gBlI2cLock = IOLockAlloc();\n"
+        "        PE_parse_boot_argn(\"bl-i2c-off\", &gBlI2cOffEn, sizeof(gBlI2cOffEn));\n"
+        "        PE_parse_boot_argn(\"bl-i2c-reg\", &gBlI2cRegArg, sizeof(gBlI2cRegArg));\n"
+        "        PE_parse_boot_argn(\"bl-i2c-mask\", &gBlI2cMaskArg, sizeof(gBlI2cMaskArg));\n"
+        "        probeI2cBacklightBus(\"i2c13-bl\", kI2c13BlPhys, 0);\n"
+        "        probeI2cBacklightBus(\"i2c3-bl\",  kI2c3BlPhys,  1);\n"
+        "        publishCalibration();\n"
+        "        publishParameters(initialDuty);\n"
+        "        registerService();",
+        "Tb375fcBacklight v20as probe i2c13-bl and i2c3-bl @0x36 once at start()",
+    )
     bl_src = KDRV_DIR / "Tb375fcBacklight.cpp"
     bl_src.write_text(fixed_bl)
     bl_obj = KDRV_DIR / "Tb375fcBacklight.o"
@@ -5122,6 +6210,12 @@ def main():
         "            IOReturn rc = tb375fc_buttons_hid_send_mask(prev_mask);",
         "Tb375fcButtonsProbe v20i instant direct wake on physical PWRKEY while disp_off=1",
     )
+    fixed_btn = replace_exact(
+        fixed_btn,
+        "        IOSleep((btn_disp_off && prev_mask == 0u && cand_mask == 0u) ? 30u : gButtonsPollMs);",
+        "        IOSleep((btn_disp_off && prev_mask == 0u && cand_mask == 0u) ? 60u : gButtonsPollMs);",
+        "Tb375fcButtonsProbe v20as relax screen-off idle poll 30ms -> 60ms",
+    )
     btn_src = KDRV_DIR / "Tb375fcButtonsProbe.cpp"
     btn_src.write_text(fixed_btn)
     btn_obj = KDRV_DIR / "Tb375fcButtonsProbe.o"
@@ -5200,11 +6294,19 @@ def main():
         "        int32_t imp = 60;\n"
         "        (void)thread_policy_set(current_thread(), 3u, &imp, 1u);\n"
         "        int c0 = cpu_number();\n"
-        "        int brc = sysctl_thread_bind_cpuid(4);\n"
-        "        IOLog(\"Tb375fcTouch: [pcore] worker cpu %d->4(now=%d) rc=%d\\n\", c0, cpu_number(), brc);\n"
+        "        int brc = sysctl_thread_bind_cpuid(2);\n"
+        "        IOLog(\"Tb375fcTouch: [ecore] worker cpu %d->2(now=%d) rc=%d\\n\", c0, cpu_number(), brc);\n"
         "    }\n"
         "    IOLog(\"Tb375fcTouch: worker started stage=%u rot=%u manual_cs=%u clk26m=%u\\n\",",
-        "Tb375fcTouchProbe v20al P-core cpu=4 + imp=60 + zero-leeway sleep helper",
+        "Tb375fcTouchProbe v20as E-core cpu=2 bind + imp=60 + zero-leeway sleep helper",
+    )
+    fixed_tp = replace_exact(
+        fixed_tp,
+        "        const uint64_t esd_interval_ms = disp_off ? 15000u : 2000u;\n"
+        "        bool idle_esd_poll = !active && (loop_ms >= last_spi_ms) && ((loop_ms - last_spi_ms) >= esd_interval_ms);",
+        "        const uint64_t esd_interval_ms = 2000u;\n"
+        "        bool idle_esd_poll = !disp_off && !active && (loop_ms >= last_spi_ms) && ((loop_ms - last_spi_ms) >= esd_interval_ms);",
+        "Tb375fcTouchProbe v20as skip 15s SPI ESD read while screen is off",
     )
     fixed_tp = replace_exact(
         fixed_tp,
@@ -5213,11 +6315,11 @@ def main():
         "        if (active_mask != 0u || stylus_in_range || irq) {\n"
         "            touchSleepCriticalUs(1000u); /* v20al: exact 1.0ms non-coalesced active touch */\n"
         "        } else if (disp_off) {\n"
-        "            IOSleep(50u);\n"
+        "            IOSleep(150u); /* v20as: relax screen-off poll 50ms -> 150ms */\n"
         "        } else {\n"
         "            touchSleepCriticalUs(2500u); /* v20al: 2.5ms non-coalesced idle (vs 7-10ms coalesced IOSleep(6)) */\n"
         "        }",
-        "Tb375fcTouchProbe v20al zero-leeway SYS_CRITICAL touch polling",
+        "Tb375fcTouchProbe v20as E-core touch polling + 150ms screen-off standby",
     )
     tp_src = KDRV_DIR / "Tb375fcTouchProbe.cpp"
     tp_src.write_text(fixed_tp)
@@ -5782,6 +6884,16 @@ def main():
         "      }",
         "ArmCpu.cpp v20ak quench stray unused SGIs (<16) without panicking",
     )
+    fixed_armcpu = replace_exact(
+        fixed_armcpu,
+        "  for (;;) {\n"
+        "    IOSleep (1000);\n"
+        "    ++secs;",
+        "  for (;;) {\n"
+        "    IOSleep (5000);\n"
+        "    secs += 5u;",
+        "ArmCpu.cpp v20as relax psciIdleInitThread 1Hz -> 5000ms preserving 30s/60s stat cadence",
+    )
     armcpu_src = KDRV_DIR / "ArmCpu.cpp"
     armcpu_src.write_text(fixed_armcpu)
     armcpu_obj = KDRV_DIR / "ArmCpu.o"
@@ -6040,17 +7152,580 @@ def main():
     m2c.compile_from_record(sp_rec, sp_iso_src, sp_iso_obj, prepend_flags=["-I", str(k_mod.VA47_INC_DIR)])
     print(f"[1m/4] Compiled isolated v20am {sp_iso_obj.name} ({sp_iso_obj.stat().st_size:,} B, 3-tier E/Big/Prime steering)", flush=True)
 
-    # 3. Link isolated native kernel using recorded m2d link command (swapping mali archive + IOBMD + kern_exec + IOPMrootDomain + sched_prim + output)
+    # 1n. v20as: Isolated libTb375fcAudio.nativemali.a (kdriver/audio-iso/Tb375fcAudio.cpp):
+    #     - Power down all 4x AW883xx SmartPAs (SYSCTRL 0x04 HMUTE|AMPPD|PWDN) when idle >= 2s
+    #       or immediately when gTb375fcDisplayOff != 0 and out_running == 0 (boot-arg audio-idle-pd=1 default).
+    #     - Wake amps cleanly (clear PWDN -> 1ms -> clear AMPPD -> 1ms -> clear HMUTE) at StartOutput!
+    #     - Relax idle audioWorker sleep from 15ms (67Hz) to event-driven 150ms woken immediately by
+    #       sheng_audio_request(), and skip pumping zeros into DL2 SRAM while amps are powered down!
+    audio_m9_dir = M2D / "audio-m9"
+    aud_mod = load_module("m9_audio_builder", audio_m9_dir / "build_m9_audio.py")
+    audio_iso_dir = KDRV_DIR / "audio-iso"
+    audio_iso_dir.mkdir(parents=True, exist_ok=True)
+    orig_aud = (audio_m9_dir / "Tb375fcAudio.cpp").read_text()
+    fixed_aud = replace_exact(
+        orig_aud,
+        "int sheng_audio_request(uint32_t selector);\n}",
+        "int sheng_audio_request(uint32_t selector);\n"
+        "extern volatile uint32_t gTb375fcDisplayOff __attribute__((weak));\n}",
+        "Tb375fcAudio v20as declare weak gTb375fcDisplayOff",
+    )
+    fixed_aud = replace_exact(
+        fixed_aud,
+        "    uint32_t interval_peak;\n"
+        "    bool     dl2_active;\n"
+        "};",
+        "    uint32_t interval_peak;\n"
+        "    bool     dl2_active;\n"
+        "    bool     amps_pd;\n"
+        "    uint32_t idle_pd_en;\n"
+        "    uint32_t wake_flag;\n"
+        "};",
+        "Tb375fcAudio v20as add amps_pd, idle_pd_en, wake_flag to AudioState",
+    )
+    fixed_aud = replace_exact(
+        fixed_aud,
+        "/* =========================================================================\n"
+        " * ShengAudio Shared Memory & Real-Time Consumer Thread\n"
+        " * ========================================================================= */",
+        "static void aw883xxSetIdlePowerDown(bool down) {\n"
+        "    if (down == gAud.amps_pd) return;\n"
+        "    if (down) {\n"
+        "        for (int i = 0; i < 4; ++i) {\n"
+        "            if (!gAud.amp_ok[i]) continue;\n"
+        "            (void)awUpd16(kAmpAddrs[i], 0x04U, (1U << 8) | (1U << 1) | (1U << 0),\n"
+        "                          (1U << 8) | (1U << 1) | (1U << 0));\n"
+        "        }\n"
+        "        gAud.amps_pd = true;\n"
+        "        if (gSram.va) {\n"
+        "            volatile uint32_t *sram32 = reinterpret_cast<volatile uint32_t *>(gSram.va);\n"
+        "            for (uint32_t i = 0; i < DL2_RING_BYTES / 4U; ++i) sram32[i] = 0U;\n"
+        "            __asm__ volatile(\"dsb st\" ::: \"memory\");\n"
+        "        }\n"
+        "        kprintf(\"[tb375fc-audio] amps -> IDLE_PD\\n\");\n"
+        "    } else {\n"
+        "        for (int i = 0; i < 4; ++i) {\n"
+        "            if (!gAud.amp_ok[i]) continue;\n"
+        "            (void)awUpd16(kAmpAddrs[i], 0x04U, (1U << 0), 0U);\n"
+        "        }\n"
+        "        IOSleep(1);\n"
+        "        for (int i = 0; i < 4; ++i) {\n"
+        "            if (!gAud.amp_ok[i]) continue;\n"
+        "            (void)awUpd16(kAmpAddrs[i], 0x04U, (1U << 1), 0U);\n"
+        "        }\n"
+        "        IOSleep(1);\n"
+        "        for (int i = 0; i < 4; ++i) {\n"
+        "            if (!gAud.amp_ok[i]) continue;\n"
+        "            (void)awUpd16(kAmpAddrs[i], 0x04U, (1U << 8), 0U);\n"
+        "        }\n"
+        "        gAud.amps_pd = false;\n"
+        "        kprintf(\"[tb375fc-audio] amps -> ACTIVE\\n\");\n"
+        "    }\n"
+        "}\n"
+        "static void audioWaitIdleMs(uint32_t ms) {\n"
+        "    if (__atomic_exchange_n(&gAud.wake_flag, 0U, __ATOMIC_ACQ_REL) != 0U) return;\n"
+        "    uint64_t deadline = 0ULL;\n"
+        "    clock_interval_to_deadline(ms, kMillisecondScale, &deadline);\n"
+        "    assert_wait_deadline(reinterpret_cast<event_t>(&gAud.wake_flag), THREAD_UNINT, deadline);\n"
+        "    if (__atomic_exchange_n(&gAud.wake_flag, 0U, __ATOMIC_ACQ_REL) != 0U) {\n"
+        "        clear_wait(current_thread(), THREAD_AWAKENED);\n"
+        "    } else {\n"
+        "        thread_block(THREAD_CONTINUE_NULL);\n"
+        "    }\n"
+        "}\n\n"
+        "/* =========================================================================\n"
+        " * ShengAudio Shared Memory & Real-Time Consumer Thread\n"
+        " * ========================================================================= */",
+        "Tb375fcAudio v20as add aw883xxSetIdlePowerDown and event-driven audioWaitIdleMs",
+    )
+    fixed_aud = replace_exact(
+        fixed_aud,
+        "    uint64_t next_stat = nowNs() + 10000000000ULL;\n"
+        "    uint64_t start_out_ns = 0ULL;",
+        "    uint32_t pdArg = 1U;\n"
+        "    PE_parse_boot_argn(\"audio-idle-pd\", &pdArg, sizeof(pdArg));\n"
+        "    gAud.idle_pd_en = (pdArg != 0U) ? 1U : 0U;\n"
+        "    gAud.amps_pd = false;\n"
+        "    uint64_t idle_since_ns = nowNs();\n"
+        "    uint64_t next_stat = nowNs() + 10000000000ULL;\n"
+        "    uint64_t start_out_ns = 0ULL;",
+        "Tb375fcAudio v20as parse audio-idle-pd boot-arg and track idle_since_ns",
+    )
+    fixed_aud = replace_exact(
+        fixed_aud,
+        "        uint32_t oreq = __atomic_exchange_n(&gAud.out_req, 0U, __ATOMIC_ACQ_REL);\n"
+        "        if (oreq == 1U) {\n"
+        "            uint64_t now_ticks = 0;",
+        "        uint32_t oreq = __atomic_exchange_n(&gAud.out_req, 0U, __ATOMIC_ACQ_REL);\n"
+        "        if (oreq == 1U) {\n"
+        "            if (gAud.amps_pd) aw883xxSetIdlePowerDown(false);\n"
+        "            idle_since_ns = 0ULL;\n"
+        "            uint64_t now_ticks = 0;",
+        "Tb375fcAudio v20as wake 4x AW883xx amps cleanly before StartOutput",
+    )
+    fixed_aud = replace_exact(
+        fixed_aud,
+        "        } else if (oreq == 2U) {\n"
+        "            gAud.out_running = 0U;",
+        "        } else if (oreq == 2U) {\n"
+        "            gAud.out_running = 0U;\n"
+        "            idle_since_ns = nowNs();",
+        "Tb375fcAudio v20as record idle_since_ns on StopOutput",
+    )
+    fixed_aud = replace_exact(
+        fixed_aud,
+        "        pumpDl2FromRing();\n"
+        "\n"
+        "        uint64_t t = nowNs();\n"
+        "        if (t >= next_stat) {\n"
+        "            uint32_t cur_pk = gAud.interval_peak;\n"
+        "            gAud.interval_peak = 0U;\n"
+        "            kprintf(\"[tb375fc-audio] stat: amps=%u run=%u loads=%u wr=%u frames=%llu peak=%u cur=%u vol=%u clk=%u(rc=%d) dl2=0x%08x ah=%d..%d sk=%d..%d tc=%d/%d\\n\",\n"
+        "                    gAud.amp_count, gAud.out_running,\n"
+        "                    gAud.diag->loads, gAud.diag->writes, gAud.ctrl->out_frames,\n"
+        "                    gAud.diag->mix_peak, cur_pk, gAud.diag->volume_milli,\n"
+        "                    gAud.diag->host_clock, gAud.diag->host_clock_result,\n"
+        "                    r32(gAfe.va, AFE_DL2_CUR),\n"
+        "                    gAud.diag->ahead_min, gAud.diag->ahead_max,\n"
+        "                    gAud.diag->skew_min, gAud.diag->skew_max,\n"
+        "                    gAud.diag->io_tc, gAud.diag->io_pri);\n"
+        "            next_stat = t + 10000000000ULL;\n"
+        "        }\n"
+        "        IOSleep(gAud.out_running ? 2U : 15U);",
+        "        uint64_t t = nowNs();\n"
+        "        const bool dispOff = (&gTb375fcDisplayOff != nullptr &&\n"
+        "                              __atomic_load_n(&gTb375fcDisplayOff, __ATOMIC_ACQUIRE) != 0u);\n"
+        "        if (gAud.out_running == 0U) {\n"
+        "            if (idle_since_ns == 0ULL) idle_since_ns = t;\n"
+        "            if (gAud.idle_pd_en && !gAud.amps_pd &&\n"
+        "                (dispOff || (t >= idle_since_ns + 2000000000ULL))) {\n"
+        "                aw883xxSetIdlePowerDown(true);\n"
+        "            }\n"
+        "        }\n"
+        "        if (gAud.out_running != 0U || !gAud.amps_pd) {\n"
+        "            pumpDl2FromRing();\n"
+        "        }\n"
+        "        if (t >= next_stat) {\n"
+        "            uint32_t cur_pk = gAud.interval_peak;\n"
+        "            gAud.interval_peak = 0U;\n"
+        "            if (!dispOff || gAud.out_running != 0U) {\n"
+        "                kprintf(\"[tb375fc-audio] stat: amps=%u(pd=%u) run=%u loads=%u wr=%u frames=%llu peak=%u cur=%u vol=%u clk=%u(rc=%d) dl2=0x%08x ah=%d..%d sk=%d..%d tc=%d/%d\\n\",\n"
+        "                        gAud.amp_count, gAud.amps_pd ? 1U : 0U, gAud.out_running,\n"
+        "                        gAud.diag->loads, gAud.diag->writes, gAud.ctrl->out_frames,\n"
+        "                        gAud.diag->mix_peak, cur_pk, gAud.diag->volume_milli,\n"
+        "                        gAud.diag->host_clock, gAud.diag->host_clock_result,\n"
+        "                        r32(gAfe.va, AFE_DL2_CUR),\n"
+        "                        gAud.diag->ahead_min, gAud.diag->ahead_max,\n"
+        "                        gAud.diag->skew_min, gAud.diag->skew_max,\n"
+        "                        gAud.diag->io_tc, gAud.diag->io_pri);\n"
+        "            }\n"
+        "            next_stat = t + ((dispOff && gAud.out_running == 0U) ? 60000000000ULL : 10000000000ULL);\n"
+        "        }\n"
+        "        if (gAud.out_running != 0U) {\n"
+        "            IOSleep(2U);\n"
+        "        } else {\n"
+        "            audioWaitIdleMs(150U);\n"
+        "        }",
+        "Tb375fcAudio v20as idle amp power-down + skip DL2 zero-pump + event-driven 150ms idle sleep",
+    )
+    fixed_aud = replace_exact(
+        fixed_aud,
+        "    if (selector == ShengAudioStartOutput) {\n"
+        "        __atomic_store_n(&gAud.out_req, 1U, __ATOMIC_RELEASE);\n"
+        "        return 0;\n"
+        "    }\n"
+        "    if (selector == ShengAudioStopOutput) {\n"
+        "        __atomic_store_n(&gAud.out_req, 2U, __ATOMIC_RELEASE);\n"
+        "        return 0;\n"
+        "    }",
+        "    if (selector == ShengAudioStartOutput) {\n"
+        "        __atomic_store_n(&gAud.out_req, 1U, __ATOMIC_RELEASE);\n"
+        "        __atomic_store_n(&gAud.wake_flag, 1U, __ATOMIC_RELEASE);\n"
+        "        thread_wakeup(reinterpret_cast<event_t>(&gAud.wake_flag));\n"
+        "        return 0;\n"
+        "    }\n"
+        "    if (selector == ShengAudioStopOutput) {\n"
+        "        __atomic_store_n(&gAud.out_req, 2U, __ATOMIC_RELEASE);\n"
+        "        __atomic_store_n(&gAud.wake_flag, 1U, __ATOMIC_RELEASE);\n"
+        "        thread_wakeup(reinterpret_cast<event_t>(&gAud.wake_flag));\n"
+        "        return 0;\n"
+        "    }",
+        "Tb375fcAudio v20as immediate thread_wakeup from sheng_audio_request",
+    )
+    aud_src = audio_iso_dir / "Tb375fcAudio.cpp"
+    aud_src.write_text(fixed_aud)
+    aud_o = audio_iso_dir / "Tb375fcAudio.o"
+    aud_cmd, aud_cwd = aud_mod.build_compile_cmd(s4, aud_src, aud_o)
+    res = subprocess.run(aud_cmd, cwd=aud_cwd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise SystemExit(f"Compile FAILED for isolated Tb375fcAudio.cpp:\n{res.stderr}\n{res.stdout}")
+    s4.KERNEL_TARGET.check_object(aud_o.read_bytes(), aud_o.name)
+    audio_arc = KDRV_DIR / "libTb375fcAudio.nativemali.a"
+    audio_arc.unlink(missing_ok=True)
+    subprocess.run([
+        str(LLVM_BIN / "llvm-ar"), "rcs", str(audio_arc),
+        str(audio_m9_dir / "ShengAudioService.late.o"),
+        str(aud_o),
+        str(audio_m9_dir / "Tb375fcAudioProbeGlue.o"),
+    ], check=True)
+    oh_aud = subprocess.check_output([str(LLVM_BIN / "llvm-objdump"), "-h", str(audio_arc)], text=True)
+    assert "__mod_init_func" not in oh_aud, "Audio archive must have 0 __mod_init_func sections!"
+    print(f"[1n/4] Compiled isolated v20as {audio_arc.name} ({audio_arc.stat().st_size:,} B, 4x AW883xx IDLE_PD + event-driven 150ms idle)", flush=True)
+
+    # 1o. v20as: Isolated Tb375fcPower.o (kdriver/power-iso/Tb375fcPower.cpp):
+    #     Record each 10s battery sample into a 64-entry ring buffer and export
+    #     tb375fc_power_dump_history() (triggered via @@TB375FC_PWR:LOG@@) with live mW calculation!
+    pwr_base_dir = BRINGUP / "m2c-base/drivers/power"
+    pwr_iso_dir = KDRV_DIR / "power-iso"
+    pwr_iso_dir.mkdir(parents=True, exist_ok=True)
+    orig_pwr = (pwr_base_dir / "Tb375fcPower.cpp").read_text()
+    fixed_pwr = replace_exact(
+        orig_pwr,
+        "extern void clock_get_calendar_microtime(clock_sec_t *secs, clock_usec_t *microsecs);\n}",
+        "extern void clock_get_calendar_microtime(clock_sec_t *secs, clock_usec_t *microsecs);\n"
+        "extern volatile uint32_t gTb375fcDisplayOff __attribute__((weak));\n"
+        "void tb375fc_power_dump_history(void);\n}",
+        "Tb375fcPower v20as declare weak gTb375fcDisplayOff and tb375fc_power_dump_history",
+    )
+    fixed_pwr = replace_exact(
+        fixed_pwr,
+        "static AppleSmartBattery *g_battery = nullptr;\n",
+        "static AppleSmartBattery *g_battery = nullptr;\n"
+        "struct Tb375fcPwrSample {\n"
+        "    uint32_t uptime_s;\n"
+        "    uint8_t  pwr;\n"
+        "    uint8_t  soc;\n"
+        "    uint8_t  disp_off;\n"
+        "    uint8_t  pad;\n"
+        "    uint16_t vbat_mv;\n"
+        "    int16_t  ibat_ma;\n"
+        "    uint16_t temp_dk;\n"
+        "};\n"
+        "static constexpr uint32_t kPwrHistCap = 64U;\n"
+        "static Tb375fcPwrSample g_pwr_hist[kPwrHistCap] = {};\n"
+        "static volatile uint32_t g_pwr_hist_head = 0U;\n"
+        "static volatile uint32_t g_pwr_hist_count = 0U;\n"
+        "extern \"C\" void tb375fc_power_dump_history(void) {\n"
+        "    const uint32_t head = __atomic_load_n(&g_pwr_hist_head, __ATOMIC_ACQUIRE);\n"
+        "    const uint32_t cnt  = __atomic_load_n(&g_pwr_hist_count, __ATOMIC_ACQUIRE);\n"
+        "    const uint32_t n    = (cnt > kPwrHistCap) ? kPwrHistCap : cnt;\n"
+        "    kprintf(\"[tb375fc-pwr-hist] BEGIN count=%u total=%u\\n\", n, head);\n"
+        "    for (uint32_t i = 0; i < n; ++i) {\n"
+        "        const uint32_t slot = (head - n + i) & (kPwrHistCap - 1U);\n"
+        "        const Tb375fcPwrSample s = g_pwr_hist[slot];\n"
+        "        const int32_t mw = (static_cast<int32_t>(s.vbat_mv) * static_cast<int32_t>(s.ibat_ma)) / 1000;\n"
+        "        kprintf(\"[tb375fc-pwr-hist] #%02u t=%us pwr=%u disp_off=%u soc=%u%% vbat=%umV ibat=%dmA p=%dmW temp=%udK\\n\",\n"
+        "                i, s.uptime_s, (unsigned)s.pwr, (unsigned)s.disp_off, (unsigned)s.soc,\n"
+        "                (unsigned)s.vbat_mv, (int)s.ibat_ma, (int)mw, (unsigned)s.temp_dk);\n"
+        "    }\n"
+        "    kprintf(\"[tb375fc-pwr-hist] END\\n\");\n"
+        "}\n",
+        "Tb375fcPower v20as add 64-entry battery history ring buffer and tb375fc_power_dump_history",
+    )
+    fixed_pwr = replace_exact(
+        fixed_pwr,
+        "        bool is_charging = ext && ((chg_st == 4U) || (chg_st == 3U) || (ibat > 10)) && (soc < 100U);\n"
+        "        tb375fc_ensure_battery_service(soc, vbat, ibat, temp_dk, cycles, ext, is_charging, aicr_ma);",
+        "        bool is_charging = ext && ((chg_st == 4U) || (chg_st == 3U) || (ibat > 10)) && (soc < 100U);\n"
+        "        {\n"
+        "            uint64_t up_t = 0, up_ns = 0;\n"
+        "            clock_get_uptime(&up_t);\n"
+        "            absolutetime_to_nanoseconds(up_t, &up_ns);\n"
+        "            const uint8_t d_off = (&gTb375fcDisplayOff != nullptr &&\n"
+        "                                   __atomic_load_n(&gTb375fcDisplayOff, __ATOMIC_ACQUIRE) != 0u) ? 1U : 0U;\n"
+        "            const uint32_t h = g_pwr_hist_head;\n"
+        "            const uint32_t idx = h & (kPwrHistCap - 1U);\n"
+        "            g_pwr_hist[idx].uptime_s = static_cast<uint32_t>(up_ns / 1000000000ULL);\n"
+        "            g_pwr_hist[idx].pwr      = ext ? 1U : 0U;\n"
+        "            g_pwr_hist[idx].soc      = static_cast<uint8_t>(soc > 100U ? 100U : soc);\n"
+        "            g_pwr_hist[idx].disp_off = d_off;\n"
+        "            g_pwr_hist[idx].pad      = 0U;\n"
+        "            g_pwr_hist[idx].vbat_mv  = vbat;\n"
+        "            g_pwr_hist[idx].ibat_ma  = ibat;\n"
+        "            g_pwr_hist[idx].temp_dk  = static_cast<uint16_t>(temp_dk);\n"
+        "            __atomic_store_n(&g_pwr_hist_head, h + 1U, __ATOMIC_RELEASE);\n"
+        "            if (g_pwr_hist_count < kPwrHistCap) {\n"
+        "                __atomic_store_n(&g_pwr_hist_count, g_pwr_hist_count + 1U, __ATOMIC_RELEASE);\n"
+        "            }\n"
+        "        }\n"
+        "        tb375fc_ensure_battery_service(soc, vbat, ibat, temp_dk, cycles, ext, is_charging, aicr_ma);",
+        "Tb375fcPower v20as record every 10s sample into 64-entry battery ring buffer",
+    )
+    pwr_iso_src = pwr_iso_dir / "Tb375fcPower.cpp"
+    pwr_iso_src.write_text(fixed_pwr)
+    pwr_iso_obj = pwr_iso_dir / "Tb375fcPower.o"
+    pwr_cmd = json.loads((pwr_base_dir / "Tb375fcPower.command.json").read_text())
+    pwr_cmd = [
+        str(pwr_iso_src) if tok.endswith("/Tb375fcPower.cpp")
+        else str(pwr_iso_obj) if tok.endswith("/Tb375fcPower.o")
+        else tok
+        for tok in pwr_cmd
+    ]
+    res = subprocess.run(pwr_cmd, cwd=s4.OBJ_DIR / "iokit/DEVELOPMENT", capture_output=True, text=True)
+    if res.returncode != 0:
+        raise SystemExit(f"Compile FAILED for isolated Tb375fcPower.cpp:\n{res.stderr}\n{res.stdout}")
+    print(f"[1o/4] Compiled isolated v20as {pwr_iso_obj.name} ({pwr_iso_obj.stat().st_size:,} B, 64-entry battery history + @@TB375FC_PWR:LOG@@)", flush=True)
+
+    # 1p. v20as: Isolated subr_log.o (kdriver/cdc-iso/):
+    #     - Adaptive CDC poll backoff: 1ms when RX/TX active (<200ms) or first 15s of boot,
+    #       15ms when screen-ON idle, 60ms when gTb375fcDisplayOff != 0 or USB !configured,
+    #       with 1s wall-time TOPRGU WDT petting!
+    #     - Add @@TB375FC_PWR:LOG@@ (calls weak tb375fc_power_dump_history()) and
+    #       @@TB375FC_DSI:SLEEP1@@ / @@TB375FC_DSI:SLEEP0@@ (calls weak tb375fc_dsi_set_sleep_mode()).
+    cdc_iso_dir = KDRV_DIR / "cdc-iso"
+    cdc_iso_dir.mkdir(parents=True, exist_ok=True)
+    for cdc_f in (M2D / "usb-cdc").iterdir():
+        if cdc_f.is_file():
+            shutil.copy2(cdc_f, cdc_iso_dir / cdc_f.name)
+    orig_cdc_inc = (M2D / "usb-cdc/tb375fc-cdc-xnu.inc").read_text()
+    fixed_cdc_inc = replace_exact(
+        orig_cdc_inc,
+        "static volatile uint32_t tb375fc_dsi_req;\n"
+        "static size_t tb375fc_dsi_match_idx;\n"
+        "static const char tb375fc_dsi_prefix[] = \"@@TB375FC_DSI:\";\n"
+        "static uint8_t tb375fc_dsi_capturing;\n"
+        "static char tb375fc_dsi_argbuf[16];\n"
+        "static size_t tb375fc_dsi_arglen;\n"
+        "static const char tb375fc_fb_magic[20] = \"@@TB375FC_FASTBOOT@@\";",
+        "static volatile uint32_t tb375fc_dsi_req;\n"
+        "static volatile uint32_t tb375fc_dsi_sleep_req;\n"
+        "static size_t tb375fc_dsi_match_idx;\n"
+        "static const char tb375fc_dsi_prefix[] = \"@@TB375FC_DSI:\";\n"
+        "static uint8_t tb375fc_dsi_capturing;\n"
+        "static char tb375fc_dsi_argbuf[16];\n"
+        "static size_t tb375fc_dsi_arglen;\n"
+        "static volatile uint32_t tb375fc_pwr_log_req;\n"
+        "static size_t tb375fc_pwrlog_match_idx;\n"
+        "static const char tb375fc_pwrlog_magic[] = \"@@TB375FC_PWR:LOG@@\";\n"
+        "static volatile uint32_t tb375fc_cdc_rx_seq;\n"
+        "static const char tb375fc_fb_magic[20] = \"@@TB375FC_FASTBOOT@@\";\n"
+        "extern volatile uint32_t gTb375fcDisplayOff __attribute__((weak_import));",
+        "tb375fc-cdc-xnu.inc v20as add PWR:LOG, DSI:SLEEP1/0, rx_seq, and weak gTb375fcDisplayOff",
+    )
+    fixed_cdc_inc = replace_exact(
+        fixed_cdc_inc,
+        "    uint32_t h = __atomic_load_n(&tb375fc_cdc_rx_head, __ATOMIC_RELAXED);\n"
+        "    uint32_t t = __atomic_load_n(&tb375fc_cdc_rx_tail, __ATOMIC_ACQUIRE);",
+        "    if (length > 0u) {\n"
+        "        __atomic_add_fetch(&tb375fc_cdc_rx_seq, 1u, __ATOMIC_RELEASE);\n"
+        "    }\n"
+        "    uint32_t h = __atomic_load_n(&tb375fc_cdc_rx_head, __ATOMIC_RELAXED);\n"
+        "    uint32_t t = __atomic_load_n(&tb375fc_cdc_rx_tail, __ATOMIC_ACQUIRE);",
+        "tb375fc-cdc-xnu.inc v20as bump rx_seq on every CDC RX chunk",
+    )
+    fixed_cdc_inc = replace_exact(
+        fixed_cdc_inc,
+        "        if (tb375fc_dsi_capturing) {\n"
+        "            if (b == '@' && tb375fc_dsi_arglen > 0u && tb375fc_dsi_argbuf[tb375fc_dsi_arglen - 1u] == '@') {\n"
+        "                if (tb375fc_dsi_arglen >= 2u) {\n"
+        "                    __atomic_store_n(&tb375fc_dsi_req, (uint32_t)(uint8_t)tb375fc_dsi_argbuf[0], __ATOMIC_RELEASE);\n"
+        "                }\n"
+        "                tb375fc_dsi_capturing = 0u;\n"
+        "                tb375fc_dsi_arglen = 0u;\n"
+        "            } else if (tb375fc_dsi_arglen + 1u < sizeof(tb375fc_dsi_argbuf) &&\n"
+        "                       ((b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '@')) {\n"
+        "                tb375fc_dsi_argbuf[tb375fc_dsi_arglen++] = (char)b;\n"
+        "            } else {\n"
+        "                tb375fc_dsi_capturing = 0u;\n"
+        "                tb375fc_dsi_arglen = 0u;\n"
+        "            }\n"
+        "        } else if (b == (uint8_t)tb375fc_dsi_prefix[tb375fc_dsi_match_idx]) {\n"
+        "            if (++tb375fc_dsi_match_idx == sizeof(tb375fc_dsi_prefix) - 1u) {\n"
+        "                tb375fc_dsi_match_idx = 0u;\n"
+        "                tb375fc_dsi_capturing = 1u;\n"
+        "                tb375fc_dsi_arglen = 0u;\n"
+        "            }\n"
+        "        } else {\n"
+        "            tb375fc_dsi_match_idx = (b == '@') ? 1u : 0u;\n"
+        "        }",
+        "        if (tb375fc_dsi_capturing) {\n"
+        "            if (b == '@' && tb375fc_dsi_arglen > 0u && tb375fc_dsi_argbuf[tb375fc_dsi_arglen - 1u] == '@') {\n"
+        "                if (tb375fc_dsi_arglen == 7u && memcmp(tb375fc_dsi_argbuf, \"SLEEP1\", 6u) == 0) {\n"
+        "                    __atomic_store_n(&tb375fc_dsi_sleep_req, 2u, __ATOMIC_RELEASE);\n"
+        "                } else if (tb375fc_dsi_arglen == 7u && memcmp(tb375fc_dsi_argbuf, \"SLEEP0\", 6u) == 0) {\n"
+        "                    __atomic_store_n(&tb375fc_dsi_sleep_req, 1u, __ATOMIC_RELEASE);\n"
+        "                } else if (tb375fc_dsi_arglen >= 2u) {\n"
+        "                    __atomic_store_n(&tb375fc_dsi_req, (uint32_t)(uint8_t)tb375fc_dsi_argbuf[0], __ATOMIC_RELEASE);\n"
+        "                }\n"
+        "                tb375fc_dsi_capturing = 0u;\n"
+        "                tb375fc_dsi_arglen = 0u;\n"
+        "            } else if (tb375fc_dsi_arglen + 1u < sizeof(tb375fc_dsi_argbuf) &&\n"
+        "                       ((b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '@')) {\n"
+        "                tb375fc_dsi_argbuf[tb375fc_dsi_arglen++] = (char)b;\n"
+        "            } else {\n"
+        "                tb375fc_dsi_capturing = 0u;\n"
+        "                tb375fc_dsi_arglen = 0u;\n"
+        "            }\n"
+        "        } else if (b == (uint8_t)tb375fc_dsi_prefix[tb375fc_dsi_match_idx]) {\n"
+        "            if (++tb375fc_dsi_match_idx == sizeof(tb375fc_dsi_prefix) - 1u) {\n"
+        "                tb375fc_dsi_match_idx = 0u;\n"
+        "                tb375fc_dsi_capturing = 1u;\n"
+        "                tb375fc_dsi_arglen = 0u;\n"
+        "            }\n"
+        "        } else if (b == '@') {\n"
+        "            tb375fc_dsi_match_idx = (tb375fc_dsi_match_idx >= 1u &&\n"
+        "                tb375fc_dsi_prefix[tb375fc_dsi_match_idx - 1u] == '@') ? 2u : 1u;\n"
+        "        } else {\n"
+        "            tb375fc_dsi_match_idx = 0u;\n"
+        "        }\n"
+        "        if (b == (uint8_t)tb375fc_pwrlog_magic[tb375fc_pwrlog_match_idx]) {\n"
+        "            if (++tb375fc_pwrlog_match_idx == sizeof(tb375fc_pwrlog_magic) - 1u) {\n"
+        "                tb375fc_pwrlog_match_idx = 0u;\n"
+        "                __atomic_store_n(&tb375fc_pwr_log_req, 1u, __ATOMIC_RELEASE);\n"
+        "            }\n"
+        "        } else if (b == '@') {\n"
+        "            tb375fc_pwrlog_match_idx = (tb375fc_pwrlog_match_idx >= 1u &&\n"
+        "                tb375fc_pwrlog_magic[tb375fc_pwrlog_match_idx - 1u] == '@') ? 2u : 1u;\n"
+        "        } else {\n"
+        "            tb375fc_pwrlog_match_idx = 0u;\n"
+        "        }",
+        "tb375fc-cdc-xnu.inc v20as parse @@TB375FC_DSI:SLEEP1/0@@ and @@TB375FC_PWR:LOG@@",
+    )
+    fixed_cdc_inc = replace_exact(
+        fixed_cdc_inc,
+        "    uint32_t loops = 0;\n"
+        "    tb375fc_qr_refresh(1);\n"
+        "    for (;;) {\n"
+        "        if ((loops++ & 0xfu) == 0u) {\n"
+        "            tb375fc_wdt_pet();\n"
+        "        }\n"
+        "        if ((loops % 700u) == 0u) {\n"
+        "            tb375fc_qr_refresh(0);\n"
+        "        }\n"
+        "        tb375fc_cdc_poll_locked_step();\n"
+        "        if (__atomic_load_n(&tb375fc_fastboot_req, __ATOMIC_ACQUIRE)) {\n"
+        "            tb375fc_do_reboot_bootloader();\n"
+        "        }\n"
+        "        if (__atomic_exchange_n(&tb375fc_snap_req, 0u, __ATOMIC_ACQ_REL)) {\n"
+        "            tb375fc_do_fb_snap();\n"
+        "        }\n"
+        "        uint32_t dsi_cmd = __atomic_exchange_n(&tb375fc_dsi_req, 0u, __ATOMIC_ACQ_REL);\n"
+        "        if (dsi_cmd) {\n"
+        "            extern void tb375fc_dsi_control(uint32_t cmd) __attribute__((weak_import));\n"
+        "            if (&tb375fc_dsi_control) {\n"
+        "                tb375fc_dsi_control(dsi_cmd);\n"
+        "            }\n"
+        "        }\n"
+        "        {\n"
+        "            uint32_t t = __atomic_load_n(&tb375fc_cdc_rx_tail, __ATOMIC_RELAXED);\n"
+        "            uint32_t h = __atomic_load_n(&tb375fc_cdc_rx_head, __ATOMIC_ACQUIRE);\n"
+        "            for (unsigned n = 0; n < 64u && t != h; ++n) {\n"
+        "                char ch = (char)tb375fc_cdc_rx_buf[t & (sizeof(tb375fc_cdc_rx_buf) - 1u)];\n"
+        "                if (!tb375fc_km_try_cinput(ch)) {\n"
+        "                    break;\n"
+        "                }\n"
+        "                ++t;\n"
+        "            }\n"
+        "            __atomic_store_n(&tb375fc_cdc_rx_tail, t, __ATOMIC_RELEASE);\n"
+        "        }\n"
+        "        delay_for_interval(1, NSEC_PER_MSEC);\n"
+        "    }",
+        "    uint64_t last_act_ns = 0ULL;\n"
+        "    uint64_t last_wdt_ns = 0ULL;\n"
+        "    uint32_t prev_rx_seq = 0u;\n"
+        "    uint64_t prev_tx_cur = 0ULL;\n"
+        "    tb375fc_qr_refresh(1);\n"
+        "    tb375fc_wdt_pet();\n"
+        "    for (;;) {\n"
+        "        uint64_t now_t = 0ULL, now_ns = 0ULL;\n"
+        "        clock_get_uptime(&now_t);\n"
+        "        absolutetime_to_nanoseconds(now_t, &now_ns);\n"
+        "        if (last_wdt_ns == 0ULL || now_ns >= last_wdt_ns + 1000000000ULL) {\n"
+        "            tb375fc_wdt_pet();\n"
+        "            last_wdt_ns = now_ns;\n"
+        "        }\n"
+        "        tb375fc_cdc_poll_locked_step();\n"
+        "        if (__atomic_load_n(&tb375fc_fastboot_req, __ATOMIC_ACQUIRE)) {\n"
+        "            tb375fc_do_reboot_bootloader();\n"
+        "        }\n"
+        "        if (__atomic_exchange_n(&tb375fc_snap_req, 0u, __ATOMIC_ACQ_REL)) {\n"
+        "            last_act_ns = now_ns;\n"
+        "            tb375fc_do_fb_snap();\n"
+        "        }\n"
+        "        if (__atomic_exchange_n(&tb375fc_pwr_log_req, 0u, __ATOMIC_ACQ_REL)) {\n"
+        "            last_act_ns = now_ns;\n"
+        "            extern void tb375fc_power_dump_history(void) __attribute__((weak_import));\n"
+        "            if (&tb375fc_power_dump_history) {\n"
+        "                tb375fc_power_dump_history();\n"
+        "            }\n"
+        "        }\n"
+        "        uint32_t dsi_slp = __atomic_exchange_n(&tb375fc_dsi_sleep_req, 0u, __ATOMIC_ACQ_REL);\n"
+        "        if (dsi_slp) {\n"
+        "            last_act_ns = now_ns;\n"
+        "            extern void tb375fc_dsi_set_sleep_mode(uint32_t on) __attribute__((weak_import));\n"
+        "            if (&tb375fc_dsi_set_sleep_mode) {\n"
+        "                tb375fc_dsi_set_sleep_mode(dsi_slp == 2u ? 1u : 0u);\n"
+        "            }\n"
+        "        }\n"
+        "        uint32_t dsi_cmd = __atomic_exchange_n(&tb375fc_dsi_req, 0u, __ATOMIC_ACQ_REL);\n"
+        "        if (dsi_cmd) {\n"
+        "            last_act_ns = now_ns;\n"
+        "            extern void tb375fc_dsi_control(uint32_t cmd) __attribute__((weak_import));\n"
+        "            if (&tb375fc_dsi_control) {\n"
+        "                tb375fc_dsi_control(dsi_cmd);\n"
+        "            }\n"
+        "        }\n"
+        "        {\n"
+        "            uint32_t t = __atomic_load_n(&tb375fc_cdc_rx_tail, __ATOMIC_RELAXED);\n"
+        "            uint32_t h = __atomic_load_n(&tb375fc_cdc_rx_head, __ATOMIC_ACQUIRE);\n"
+        "            for (unsigned n = 0; n < 64u && t != h; ++n) {\n"
+        "                char ch = (char)tb375fc_cdc_rx_buf[t & (sizeof(tb375fc_cdc_rx_buf) - 1u)];\n"
+        "                if (!tb375fc_km_try_cinput(ch)) {\n"
+        "                    break;\n"
+        "                }\n"
+        "                ++t;\n"
+        "            }\n"
+        "            __atomic_store_n(&tb375fc_cdc_rx_tail, t, __ATOMIC_RELEASE);\n"
+        "        }\n"
+        "        const uint32_t cur_rx_seq = __atomic_load_n(&tb375fc_cdc_rx_seq, __ATOMIC_ACQUIRE);\n"
+        "        const uint64_t cur_tx_cur = tb375fc_cdc_board.service.tx.cursor;\n"
+        "        const int can_tx = cdc_can_send(&tb375fc_cdc_board.service.control.protocol.acm);\n"
+        "        const int tx_busy = (cur_tx_cur != prev_tx_cur) ||\n"
+        "                            (tb375fc_cdc_board.service.tx.pending != 0u) ||\n"
+        "                            (can_tx && cur_tx_cur < tb375fc_cdc_klog.written);\n"
+        "        if (cur_rx_seq != prev_rx_seq || tx_busy) {\n"
+        "            prev_rx_seq = cur_rx_seq;\n"
+        "            prev_tx_cur = cur_tx_cur;\n"
+        "            last_act_ns = now_ns;\n"
+        "        }\n"
+        "        const int disp_off = (&gTb375fcDisplayOff != NULL &&\n"
+        "                              __atomic_load_n(&gTb375fcDisplayOff, __ATOMIC_ACQUIRE) != 0u);\n"
+        "        const int usb_cfg = (tb375fc_cdc_board.configured != 0u);\n"
+        "        uint32_t sleep_ms;\n"
+        "        if (now_ns < 15000000000ULL || (last_act_ns != 0ULL && now_ns <= last_act_ns + 200000000ULL)) {\n"
+        "            sleep_ms = 1u;\n"
+        "        } else if (disp_off || !usb_cfg) {\n"
+        "            sleep_ms = 60u;\n"
+        "        } else {\n"
+        "            sleep_ms = 15u;\n"
+        "        }\n"
+        "        delay_for_interval(sleep_ms, NSEC_PER_MSEC);\n"
+        "    }",
+        "tb375fc-cdc-xnu.inc v20as adaptive 1/15/60ms poll backoff + 1s wall-time WDT pet + PWR:LOG/DSI:SLEEP dispatch",
+    )
+    (cdc_iso_dir / "tb375fc-cdc-xnu.inc").write_text(fixed_cdc_inc)
+    cdc_subr_src = cdc_iso_dir / "subr_log.c"
+    shutil.copy2(M2D / "xnu-src/bsd/kern/subr_log.c", cdc_subr_src)
+    cdc_subr_obj = cdc_iso_dir / "subr_log.o"
+    subr_rec = m2c.load_compile_record("bsd/DEVELOPMENT/subr_log.o.json")
+    m2c.compile_from_record(subr_rec, cdc_subr_src, cdc_subr_obj, prepend_flags=["-I", str(cdc_iso_dir)])
+    print(f"[1p/4] Compiled isolated v20as {cdc_subr_obj.name} ({cdc_subr_obj.stat().st_size:,} B, adaptive 1/15/60ms CDC + PWR:LOG + DSI:SLEEP1/0)", flush=True)
+
+    # 3. Link isolated native kernel using recorded m2d link command (swapping mali/audio archives + IOBMD + kern_exec + IOPMrootDomain + sched_prim + subr_log + Tb375fcPower + output)
     base_fl = (M2D / "link.filelist").read_text().splitlines()
     old_iobmd_line = str(M2D / "xnu-objs/IOBufferMemoryDescriptor.cpo")
     old_kexec_line = str(M2D / "xnu-objs/kern_exec.o")
     old_ipck_line = str(M2D / "xnu-objs/ipc_kobject.o")
     old_sp_line = str(M2D / "xnu-objs/sched_prim.o")
+    old_subr_line = str(M2D / "xnu-objs/subr_log.o")
+    old_pwr_line = str(BRINGUP / "m2c-base/drivers/power/Tb375fcPower.o")
     old_iopm_matches = [l for l in base_fl if l.endswith("/iokit/DEVELOPMENT/IOPMrootDomain.cpo")]
     assert base_fl.count(old_iobmd_line) == 1, f"Expected 1 IOBMD entry in link.filelist, got {base_fl.count(old_iobmd_line)}"
     assert base_fl.count(old_kexec_line) == 1, f"Expected 1 kern_exec entry in link.filelist, got {base_fl.count(old_kexec_line)}"
     assert base_fl.count(old_ipck_line) == 1, f"Expected 1 ipc_kobject entry in link.filelist, got {base_fl.count(old_ipck_line)}"
     assert base_fl.count(old_sp_line) == 1, f"Expected 1 sched_prim entry in link.filelist, got {base_fl.count(old_sp_line)}"
+    assert base_fl.count(old_subr_line) == 1, f"Expected 1 subr_log entry in link.filelist, got {base_fl.count(old_subr_line)}"
+    assert base_fl.count(old_pwr_line) == 1, f"Expected 1 Tb375fcPower entry in link.filelist, got {base_fl.count(old_pwr_line)}"
     assert len(old_iopm_matches) == 1, f"Expected 1 IOPMrootDomain entry in link.filelist, got {len(old_iopm_matches)}"
     old_iopm_line = old_iopm_matches[0]
     iso_fl = KDRV_DIR / "link.filelist"
@@ -6059,6 +7734,8 @@ def main():
         else str(kexec_obj) if l == old_kexec_line
         else str(ipck_obj) if l == old_ipck_line
         else str(sp_iso_obj) if l == old_sp_line
+        else str(cdc_subr_obj) if l == old_subr_line
+        else str(pwr_iso_obj) if l == old_pwr_line
         else str(iopm_obj) if l == old_iopm_line
         else l
         for l in base_fl
@@ -6075,6 +7752,7 @@ def main():
     swapped_touch = False
     swapped_stor = False
     swapped_armcpu = False
+    swapped_audio = False
     swapped_out = False
     swapped_fl = False
     i = 0
@@ -6109,14 +7787,17 @@ def main():
         elif "libArmCpu.a" in tok:
             new_cmd.append("-Wl,-force_load," + str(armcpu_arc))
             swapped_armcpu = True
+        elif "libTb375fcAudio.m9.a" in tok:
+            new_cmd.append("-Wl,-force_load," + str(audio_arc))
+            swapped_audio = True
         elif tok.startswith("-Wl,-filelist,") and tok.endswith("/m2d-root/link.filelist"):
             new_cmd.append("-Wl,-filelist," + str(iso_fl))
             swapped_fl = True
         else:
             new_cmd.append(tok)
         i += 1
-    assert swapped_mali and swapped_gop and swapped_wifi and swapped_bt and swapped_bl and swapped_touch and swapped_stor and swapped_armcpu and swapped_out and swapped_fl, (
-        f"Failed swap: mali={swapped_mali} gop={swapped_gop} wifi={swapped_wifi} bt={swapped_bt} bl={swapped_bl} touch={swapped_touch} stor={swapped_stor} armcpu={swapped_armcpu} out={swapped_out} fl={swapped_fl}"
+    assert swapped_mali and swapped_gop and swapped_wifi and swapped_bt and swapped_bl and swapped_touch and swapped_stor and swapped_armcpu and swapped_audio and swapped_out and swapped_fl, (
+        f"Failed swap: mali={swapped_mali} gop={swapped_gop} wifi={swapped_wifi} bt={swapped_bt} bl={swapped_bl} touch={swapped_touch} stor={swapped_stor} armcpu={swapped_armcpu} audio={swapped_audio} out={swapped_out} fl={swapped_fl}"
     )
 
     link_log = KDRV_DIR / "link.log"

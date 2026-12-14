@@ -39,6 +39,62 @@ struct SettingsView: View {
                 }
                 .padding(.vertical, 4)
 
+                HStack(spacing: 12) {
+                    Circle()
+                        .fill(installCoordinator.localDaemonOnline ? UniShelfTheme.success : Color.secondary.opacity(0.45))
+                        .frame(width: 10, height: 10)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(l10n.daemonSectionTitle)
+                                .font(.subheadline.weight(.semibold))
+                            Text(installCoordinator.localDaemonOnline ? l10n.daemonOnline : l10n.daemonOffline)
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(installCoordinator.localDaemonOnline ? UniShelfTheme.success : .secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(
+                                    Capsule().fill(
+                                        (installCoordinator.localDaemonOnline ? UniShelfTheme.success : Color.secondary).opacity(0.14)
+                                    )
+                                )
+                            if let ver = installCoordinator.localDaemonVersion, installCoordinator.localDaemonOnline {
+                                Text(ver)
+                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(UniShelfTheme.indigo)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill(UniShelfTheme.indigo.opacity(0.12)))
+                            }
+                            if installCoordinator.localDaemonBusy {
+                                Text(l10n.daemonBusy)
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(UniShelfTheme.warning)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill(UniShelfTheme.warning.opacity(0.14)))
+                            }
+                        }
+                        Text(installCoordinator.daemonURL(path: "/health")?.absoluteString ?? "http://127.0.0.1:8766/health")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        Task { await installCoordinator.checkLocalDaemonHealth() }
+                    } label: {
+                        if installCoordinator.isCheckingDaemonHealth {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Label(l10n.actionRefresh, systemImage: "arrow.clockwise")
+                                .font(.caption.weight(.semibold))
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(installCoordinator.isCheckingDaemonHealth)
+                }
+                .padding(.vertical, 2)
+
                 Toggle(isOn: $downloadManager.enforceSHA256) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(l10n.settingsVerifyHash)
@@ -95,7 +151,7 @@ struct SettingsView: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(l10n.brandBannerTitle)
                             .font(.headline)
-                        Text("Version 1.0.0 (Build 1) • dev.unishelf.hub")
+                        Text("Version \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0") (Build \(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1")) • dev.unishelf.hub")
                             .font(.system(size: 12, design: .monospaced))
                             .foregroundStyle(.secondary)
                     }
@@ -108,5 +164,8 @@ struct SettingsView: View {
             }
         }
         .navigationTitle(l10n.settingsTitle)
+        .task {
+            await installCoordinator.checkLocalDaemonHealth()
+        }
     }
 }

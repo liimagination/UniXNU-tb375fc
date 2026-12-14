@@ -42,7 +42,8 @@ struct ActionPillButton: View {
     var body: some View {
         Group {
             if isInstalling {
-                pillLabel(text: l10n.actionInstalling, showSpinner: true, accent: UniShelfTheme.teal)
+                let statusText = installCoordinator.activeInstallStatuses[app.bundleIdentifier] ?? l10n.actionInstalling
+                pillLabel(text: statusText, showSpinner: true, accent: UniShelfTheme.teal)
             } else if let dl = activeDownload {
                 if dl.isVerifying {
                     pillLabel(text: l10n.actionVerifying, showSpinner: true, accent: UniShelfTheme.indigo)

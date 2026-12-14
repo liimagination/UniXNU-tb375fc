@@ -1,0 +1,23 @@
+{
+  "source": "https://updates.cdn-apple.com/2026FallFCS/6074e110-d48d-40c2-b0e8-b611520941a3/iPad17,1,iPad17,2,iPad17,3,iPad17,4_27.0.1_24A446_Restore.ipsw",
+  "build": "24A446",
+  "product": "iPad17,3",
+  "members": {
+    "OS": {
+      "member": "043-68950-668.dmg.aea",
+      "zip_method": 0,
+      "zip_crc32": "9c6d76c3",
+      "archive_bytes": 8254390272,
+      "header_offset": 0,
+      "data_start": 71
+    },
+    "Cryptex1,SystemOS": {
+      "member": "043-69086-713.dmg.aea",
+      "zip_method": 0,
+      "zip_crc32": "3929293c",
+      "archive_bytes": 2348810240,
+      "header_offset": 8422162574,
+      "data_start": 8422162645
+    }
+  }
+}

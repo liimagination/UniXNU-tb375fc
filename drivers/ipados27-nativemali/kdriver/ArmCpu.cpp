@@ -1740,8 +1740,8 @@ static void psciIdleInitThread (void *, wait_result_t)
 
   uint32_t secs = 0;
   for (;;) {
-    IOSleep (1000);
-    ++secs;
+    IOSleep (5000);
+    secs += 5u;
     const bool probeNow = (__atomic_exchange_n (&gPsciProbeReq, 0u, __ATOMIC_ACQ_REL) != 0u);
     if (probeNow && psciOk && effMask != 0u) {
       runPsciStateProbe (canaryBit, effMask);

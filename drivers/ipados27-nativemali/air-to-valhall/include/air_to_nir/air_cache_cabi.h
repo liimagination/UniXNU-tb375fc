@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(9) /* v9 (v20ar): sink_same_block_tex_to_first_use + bounded FAU spans -> 111/119 QC FS r=32 */
+#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(10) /* v10 (v20as): UniXNU/NativeMetal#73 AIR port (quadgroup sysvals, abs_diff, inline asm, MD_OLD_NODE, legacy MTLB) */
 #define NM_AIR_CACHE_KEY_BYTES      UINT32_C(32)
 #define NM_AIR_CACHE_KEY_HEX_LEN    UINT32_C(65) /* 64 lowercase hex chars + NUL */
 

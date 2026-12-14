@@ -171,6 +171,8 @@ def main(argv: list[str] | None = None) -> int:
         "-framework", "Foundation",
         "-framework", "CryptoKit",
         "-framework", "Network",
+        "-framework", "UniformTypeIdentifiers",
+        "-lz",
         "-Xlinker", "-rpath", "-Xlinker", "@executable_path/Frameworks",
         "-o", str(binary_path),
         *[str(p) for p in swift_files],

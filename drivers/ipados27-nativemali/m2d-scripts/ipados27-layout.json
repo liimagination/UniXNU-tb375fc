@@ -1,0 +1,63 @@
+{
+  "target": "ipados-27.0.1-24A446",
+  "userdata_first_lba": 2803712,
+  "userdata_last_lba": 62410743,
+  "ipados_ro_min_lba": 54220000,
+  "ipados_manifest_absolute_lba": 54220288,
+  "ipados_manifest_userdata_offset": 210602295296,
+  "ipados_layout_bytes": 15753805824,
+  "ipados_layout_end_lba": 58066431,
+  "shngroot_header_sha256": "ebf57107c50274b8e05ce0c39a15901329e54e76d9ea351a4d637c3bd1639b07",
+  "root_policies_bytes": 1152,
+  "root_policies_sha256": "2414618ff1a2a18053035d6f629dd7df457bd491ecb94acfe2be98f7bf906d40",
+  "entries": [
+    {
+      "name": "OS",
+      "path": "/Users/imagination/Documents/Unixnu/local-artifacts/ipados27-bringup/m2d-root/ipsw-24A446/043-68950-668.dmg",
+      "bytes": 9613344768,
+      "offset": 1048576,
+      "block_size": 512,
+      "flags": 1,
+      "sha256": "8a12cdad43f8f0d33dadcf01a800a560222baf40c05f71374c460ba57ba3a739",
+      "userdata_offset": 210603343872,
+      "absolute_lba": 54220544,
+      "blocks": 2347008
+    },
+    {
+      "name": "SystemOS",
+      "path": "/Users/imagination/Documents/Unixnu/local-artifacts/ipados27-bringup/m2d-root/ipsw-24A446/043-69086-713.dmg",
+      "bytes": 6016729088,
+      "offset": 9614393344,
+      "block_size": 512,
+      "flags": 1,
+      "sha256": "d5b4873d35c85f96eaafaa31c59602b485afe33b5067eff1af67ba31204cdb4a",
+      "userdata_offset": 220216688640,
+      "absolute_lba": 56567552,
+      "blocks": 1468928
+    },
+    {
+      "name": "OS.vroot",
+      "path": "/Users/imagination/Documents/Unixnu/local-artifacts/ipados27-bringup/m2d-root/policies/OS/hashes.bin",
+      "bytes": 75104256,
+      "offset": 15631122432,
+      "block_size": 4096,
+      "flags": 3,
+      "sha256": "bceb017ee61bccb1367a19e8fd0cb378c77aa7db93c7aa56450b99a6de1e776f",
+      "userdata_offset": 226233417728,
+      "absolute_lba": 58036480,
+      "blocks": 18336
+    },
+    {
+      "name": "SystemOS.vroot",
+      "path": "/Users/imagination/Documents/Unixnu/local-artifacts/ipados27-bringup/m2d-root/policies/SystemOS/hashes.bin",
+      "bytes": 47005696,
+      "offset": 15706619904,
+      "block_size": 4096,
+      "flags": 3,
+      "sha256": "eccdb04b06e2eac64ce279d0326356c068b41c6f700b59df27ed70baa3183156",
+      "userdata_offset": 226308915200,
+      "absolute_lba": 58054912,
+      "blocks": 11476
+    }
+  ]
+}

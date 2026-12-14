@@ -1,0 +1,22 @@
+{
+  "count": 1,
+  "total_bytes": 79597,
+  "total_cdhashes": 1,
+  "apps": [
+    {
+      "bundle_id": "dev.tb375fc.malibench",
+      "name": "MaliBench",
+      "version": "1.0.0",
+      "app_dir": "MaliBench.app",
+      "source_ipa": "MaliBench.ipa",
+      "ipa_file": "dev.tb375fc.malibench.ipa",
+      "ipa_bytes": 79597,
+      "ipa_sha256": "a9de69998399b338a16e2df505b8de33b46716662ce1dc43a739e8639980fde4",
+      "main_cdhash": "a55c42abc0f692e3a54e4716c9e7a90af1dbb724",
+      "cdhashes": [
+        "a55c42abc0f692e3a54e4716c9e7a90af1dbb724"
+      ],
+      "signed_machos": 1
+    }
+  ]
+}

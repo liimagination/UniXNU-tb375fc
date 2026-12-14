@@ -1,0 +1,15 @@
+{
+  "bytes": 68719476736,
+  "sha256": "b579b90cb38dba1f6e0346b24035f3a738656911a4b69916e4dbd62634f162f4",
+  "encoded_bytes": 1187968,
+  "encoded_sha256": "af6cd15bfcf7dcebd8e8cabaefb20df7e0c1c41b4f0c7ecf3a4a1ba531841915",
+  "packed": true,
+  "volume_uuid": "C5001B62-FD1E-4672-A17A-A2C9D8A9126F",
+  "build": "24A446",
+  "apfs_blocks": 16777216,
+  "apfs_bytes": 68719476736,
+  "fsck_apfs_passed": true,
+  "skip_setup": true,
+  "no_auto_dim": true,
+  "output": "/Users/imagination/Documents/Unixnu/local-artifacts/ipados27-bringup/m2d-root/ipados27-data-seed-64g.dbr"
+}

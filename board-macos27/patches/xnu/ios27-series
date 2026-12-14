@@ -1,0 +1,8 @@
+# OS patch paths for xnu-12377.121.6, one per line in application order.
+# No Darwin 26 XNU source is published yet; 24A446 runs on xnu-12377 with the Darwin 26 system calls and KPIs added.
+boot-progress-tb375fc.patch
+arch:../../../patches/xnu-12377/darwin26-syscalls.patch
+arch:../../../patches/xnu-12377/darwin26-kpi.patch
+arch:../../../patches/xnu-12377/darwin26-shared-region.patch
+arch:../../../patches/xnu-12377/native-amfi-stack-granule.patch
+arch:../../../patches/xnu-12377/native-iokit-start-check.patch

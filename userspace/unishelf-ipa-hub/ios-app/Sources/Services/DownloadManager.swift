@@ -11,10 +11,12 @@ final class DownloadManager: NSObject, ObservableObject {
         didSet { UserDefaults.standard.set(enforceSHA256, forKey: "unishelf.enforceSHA256") }
     }
     @Published var lastBannerMessage: String?
+    @Published private(set) var isImportingLocalIPA = false
 
     let vaultDirectory: URL
     private let vaultIndexURL: URL
     private let resumeDataDir: URL
+    private let iconsDirectory: URL
 
     private var urlSession: URLSession!
     private var taskByKey: [String: URLSessionDownloadTask] = [:]
@@ -27,11 +29,13 @@ final class DownloadManager: NSObject, ObservableObject {
         self.vaultDirectory = docs.appendingPathComponent("UniShelfVault", isDirectory: true)
         self.vaultIndexURL = vaultDirectory.appendingPathComponent("vault_index.json")
         self.resumeDataDir = vaultDirectory.appendingPathComponent(".resume", isDirectory: true)
+        self.iconsDirectory = vaultDirectory.appendingPathComponent(".icons", isDirectory: true)
 
         super.init()
 
         try? FileManager.default.createDirectory(at: vaultDirectory, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: resumeDataDir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: iconsDirectory, withIntermediateDirectories: true)
 
         if UserDefaults.standard.object(forKey: "unishelf.enforceSHA256") != nil {
             self.enforceSHA256 = UserDefaults.standard.bool(forKey: "unishelf.enforceSHA256")
@@ -192,10 +196,92 @@ final class DownloadManager: NSObject, ObservableObject {
         activeDownloads.removeValue(forKey: k)
     }
 
+    // MARK: - Local .ipa Import (Files App / "Open in UniShelf")
+
+    /// Imports a local `.ipa` file (handling security-scoped URLs), copies it into the
+    /// UniShelf vault, parses `Payload/*.app/Info.plist` via `IPAMetadataReader`, computes
+    /// SHA-256, and registers a verified `LocalPackageRecord` ready for 1-tap install.
+    func importLocalIPA(from sourceURL: URL) async throws -> LocalPackageRecord {
+        isImportingLocalIPA = true
+        defer { isImportingLocalIPA = false }
+
+        let vaultDir = self.vaultDirectory
+        let iconsDir = self.iconsDirectory
+
+        let record: LocalPackageRecord = try await Task.detached(priority: .userInitiated) {
+            let didAccess = sourceURL.startAccessingSecurityScopedResource()
+            defer {
+                if didAccess {
+                    sourceURL.stopAccessingSecurityScopedResource()
+                }
+            }
+
+            let fm = FileManager.default
+            try fm.createDirectory(at: vaultDir, withIntermediateDirectories: true)
+            try fm.createDirectory(at: iconsDir, withIntermediateDirectories: true)
+
+            let tempURL = vaultDir.appendingPathComponent(".import-\(UUID().uuidString).ipa")
+            defer {
+                if fm.fileExists(atPath: tempURL.path) {
+                    try? fm.removeItem(at: tempURL)
+                }
+            }
+
+            try fm.copyItem(at: sourceURL, to: tempURL)
+
+            let parsed = try IPAMetadataReader.readMetadataAndIcon(from: tempURL, extractIcon: true)
+            let meta = parsed.metadata
+            let (computedHex, fileSize) = try Self.computeSHA256(for: tempURL)
+
+            let fileName = Self.safeFileName(bundleID: meta.bundleIdentifier, version: meta.version)
+            let finalURL = vaultDir.appendingPathComponent(fileName)
+            if fm.fileExists(atPath: finalURL.path) {
+                try fm.removeItem(at: finalURL)
+            }
+            try fm.moveItem(at: tempURL, to: finalURL)
+
+            var localIconURLString = ""
+            if let iconData = parsed.iconData, !iconData.isEmpty {
+                let iconBase = fileName.hasSuffix(".ipa") ? String(fileName.dropLast(4)) : fileName
+                let iconFileURL = iconsDir.appendingPathComponent("\(iconBase).png")
+                if (try? iconData.write(to: iconFileURL, options: .atomic)) != nil {
+                    localIconURLString = iconFileURL.absoluteString
+                }
+            }
+
+            return LocalPackageRecord(
+                bundleIdentifier: meta.bundleIdentifier,
+                appName: meta.displayName,
+                version: meta.version,
+                build: meta.build,
+                fileName: fileName,
+                sizeBytes: fileSize,
+                expectedSHA256: computedHex,
+                computedSHA256: computedHex,
+                verificationState: .matched,
+                downloadedAt: Date(),
+                iconURL: localIconURLString,
+                remoteManifestURL: "",
+                isDemo: false,
+                sourceLabel: "本地导入 / Local Import",
+                minOSVersion: meta.minimumOSVersion
+            )
+        }.value
+
+        vaultPackages.removeAll { $0.id == record.id }
+        vaultPackages.insert(record, at: 0)
+        persistVaultIndex()
+        lastBannerMessage = "✓ \(record.appName) v\(record.version) 已导入到本地包库"
+        return record
+    }
+
     // MARK: - Vault Management
 
     func deletePackage(_ record: LocalPackageRecord) {
         try? FileManager.default.removeItem(at: fileURL(for: record))
+        if let iconURL = URL(string: record.iconURL), iconURL.isFileURL {
+            try? FileManager.default.removeItem(at: iconURL)
+        }
         vaultPackages.removeAll { $0.id == record.id }
         persistVaultIndex()
     }
@@ -203,6 +289,9 @@ final class DownloadManager: NSObject, ObservableObject {
     func clearVault() {
         for rec in vaultPackages {
             try? FileManager.default.removeItem(at: fileURL(for: rec))
+            if let iconURL = URL(string: rec.iconURL), iconURL.isFileURL {
+                try? FileManager.default.removeItem(at: iconURL)
+            }
         }
         vaultPackages.removeAll()
         persistVaultIndex()
@@ -230,7 +319,7 @@ final class DownloadManager: NSObject, ObservableObject {
         return resumeDataDir.appendingPathComponent("\(safe).resume")
     }
 
-    private static func safeFileName(bundleID: String, version: String) -> String {
+    private nonisolated static func safeFileName(bundleID: String, version: String) -> String {
         let raw = "\(bundleID)-\(version)"
         let safe = raw.replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "_", options: .regularExpression)
         return "\(safe).ipa"

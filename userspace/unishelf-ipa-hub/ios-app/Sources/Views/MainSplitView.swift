@@ -17,6 +17,7 @@ struct MainSplitView: View {
     @EnvironmentObject private var appSettings: AppSettingsStore
     @EnvironmentObject private var repository: SourceRepository
     @EnvironmentObject private var downloadManager: DownloadManager
+    @EnvironmentObject private var localOTAServer: LocalOTAServer
     @EnvironmentObject private var installCoordinator: InstallCoordinator
 
     private var l10n: L10n { appSettings.l10n }
@@ -97,6 +98,37 @@ struct MainSplitView: View {
             }
         }
         .tabViewStyle(.sidebarAdaptable)
+        .onChange(of: installCoordinator.shouldNavigateToDownloads) { _, shouldGo in
+            if shouldGo {
+                selectedTab = .downloads
+                installCoordinator.shouldNavigateToDownloads = false
+            }
+        }
+        .alert(
+            l10n.downloadsImportPromptTitle,
+            isPresented: Binding(
+                get: { installCoordinator.pendingImportedRecord != nil },
+                set: { if !$0 { installCoordinator.pendingImportedRecord = nil } }
+            ),
+            presenting: installCoordinator.pendingImportedRecord
+        ) { rec in
+            Button(l10n.downloadsInstallNow) {
+                installCoordinator.pendingImportedRecord = nil
+                Task {
+                    await installCoordinator.installLocalRecord(
+                        rec,
+                        repository: repository,
+                        downloadManager: downloadManager,
+                        localOTAServer: localOTAServer
+                    )
+                }
+            }
+            Button(l10n.downloadsLater, role: .cancel) {
+                installCoordinator.pendingImportedRecord = nil
+            }
+        } message: { rec in
+            Text("\(rec.appName) v\(rec.version) (Build \(rec.build))\n\(rec.bundleIdentifier) • \(ByteFormatting.string(from: rec.sizeBytes))\nSHA-256: \(String(rec.computedSHA256.prefix(16)))…")
+        }
         .alert(
             installCoordinator.alertTitle ?? "UniShelf",
             isPresented: Binding(

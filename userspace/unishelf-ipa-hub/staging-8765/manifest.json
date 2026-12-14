@@ -1,0 +1,22 @@
+{
+  "count": 1,
+  "total_bytes": 698861,
+  "total_cdhashes": 1,
+  "apps": [
+    {
+      "bundle_id": "dev.unishelf.hub",
+      "name": "UniShelf",
+      "version": "1.1.0",
+      "app_dir": "UniShelf.app",
+      "source_ipa": "UniShelf.ipa",
+      "ipa_file": "dev.unishelf.hub.ipa",
+      "ipa_bytes": 698861,
+      "ipa_sha256": "9e448d5d8ad494b9b4df74d972c1f284898bcf71675c61cacfd98dee00c7deca",
+      "main_cdhash": "9580445227e3f99ae3e7965d1821cd290c230632",
+      "cdhashes": [
+        "9580445227e3f99ae3e7965d1821cd290c230632"
+      ],
+      "signed_machos": 1
+    }
+  ]
+}

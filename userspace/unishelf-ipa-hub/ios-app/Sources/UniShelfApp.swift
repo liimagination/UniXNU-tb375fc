@@ -56,7 +56,24 @@ struct UniShelfApp: App {
                 .environmentObject(installCoordinator)
                 .tint(UniShelfTheme.indigo)
                 .task {
-                    await repository.refreshAll()
+                    async let refresh: Void = repository.refreshAll()
+                    async let health: Void = installCoordinator.checkLocalDaemonHealth()
+                    _ = await (refresh, health)
+                }
+                .onOpenURL { url in
+                    guard url.isFileURL else { return }
+                    installCoordinator.shouldNavigateToDownloads = true
+                    Task {
+                        do {
+                            let rec = try await downloadManager.importLocalIPA(from: url)
+                            installCoordinator.pendingImportedRecord = rec
+                        } catch {
+                            installCoordinator.presentAlert(
+                                title: "导入 .ipa 失败",
+                                message: error.localizedDescription
+                            )
+                        }
+                    }
                 }
         }
     }

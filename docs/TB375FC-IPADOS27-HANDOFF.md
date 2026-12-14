@@ -1,19 +1,60 @@
 # TB375FC iPadOS 27.0.1 (24A446) 启动交接文档
 
-**更新日期**：2026-12-10 00:28 (+08:00)  
+**更新日期**：2026-12-15 01:20 (+08:00)  
 **目标硬件**：Lenovo Xiaoxin Pad Pro 12.7 2025（**TB375FC**，MT6897 / Dimensity 8300，8 核 ARM64v8.3+，Mali-G615 MC5 Arch 11.8 `gpu_id=0xb8a31030`，8 GiB LPDDR5X @ `0x40000000`，256 GB UFS 4.0 LUN2，2944×1840 144/120 Hz 双 DSI Tianma NT36532 面板）  
 **目标系统**：iPadOS 27.0.1（Build `24A446`，`iPad17,3` / `J820AP`，`arm64e`，`xnu-12377.121.6`）  
-**当前设备槽位状态（2026-12-10 00:27）**：平板已按用户要求刷回**原厂 Android**（`boot_a.stock.img` SHA-256 `1ad2cb45...` + 原厂 `vendor_boot_a.img` SHA-256 `07ceeb25...` 双双 `OKAY` 并重启）；UFS LUN2 上的原厂 Android `userdata` 与隔离的 64 GiB iPadOS 27 APFS Data / macOS 27 分区均 **100% 无损保留**。随时切回 iPadOS 27 `120hz-v20ar` 只需进 Fastboot 执行：
+**当前设备槽位状态（2026-12-15 01:20）**：平板已于 `2026-12-13 23:40` 无损刷回**原厂 Android**（`boot_a = boot_a.stock.img` + `vendor_boot_a = current-stock/vendor_boot_a.img`，均 `OKAY` 并重启）；UFS LUN2 上的原厂 Android `userdata`、macOS 27 128 GiB APFS Data 与隔离的 64 GiB iPadOS 27 APFS Data 分区均 **100% 无损保留**。随时切回最新实机验收通过的 **`iPadOS 27.0.1 (120hz-v20at)`** 只需进 Fastboot 执行：
 ```bash
 FB=/Users/imagination/Documents/Unixnu/local-artifacts/macos27-firstboot/postmmu-diag/m5-gui/fastboot-noclear
 $FB -s HA227LJ3 flash boot_a /Users/imagination/Documents/Unixnu/local-artifacts/macos27-firstboot/initboot-history/boot-payload.img
-$FB -s HA227LJ3 flash vendor_boot_a /Users/imagination/Documents/Unixnu/local-artifacts/ipados27-bringup/m2d-root/gpu-native-mali/vendor_boot_a-ipados27-nativemali-120hz-v20ar.img
+$FB -s HA227LJ3 flash vendor_boot_a /Users/imagination/Documents/Unixnu/local-artifacts/ipados27-bringup/m2d-root/vendor_boot_a-ipados27-nativemali-120hz-v20at.img
 $FB -s HA227LJ3 reboot
 ```
 
 ---
 
-## 0.0 最新实机状态（2026-12-09 20:45 — `120hz-v20ar` 44.6 分钟 / `48,115` 帧真机验收：Safari 视频卡顿 4 根因彻底修复 + `T4` `variable_blur_*` `r=64→r=32` + `T5` 硬件原生 10 种 ETC2/EAC + 42 种 ASTC 2D + `caihong v206` 干净绘制直通 + `T9` VDEC 解锁拷贝 + `T10` 照片缩略图验证无偏红；连续 8/8 次零 panic 启动，`0` 故障，全场景活跃 120 Hz 率 `80.2% → 88.4%`，Safari 抖音/B站 MSE 播放双双锁满 `100.0% (119.3 FPS)`！）
+## 0.0 最新实机状态（2026-12-13 / 2026-12-15 — `120hz-v20at` 11.4 分钟 / `10,452` 帧真机验收 + 「文件」闪退与 UniShelf「导入 .ipa」无反应根因定案 + 全量无本地依赖同步至 GitHub）
+
+### 一、最新验收镜像（纯 NativeMetal-on-Mali-G615 `120hz-v20at`；平板当前已刷回原厂 Android，准备转入 macOS 27 阶段）
+- **当前 `vendor_boot_a` 镜像**：[vendor_boot_a-ipados27-nativemali-120hz-v20at.img](file:///Users/imagination/Documents/Unixnu/local-artifacts/ipados27-bringup/m2d-root/vendor_boot_a-ipados27-nativemali-120hz-v20at.img)（`67,108,864 B`，SHA-256 `e2ab3cada587f5265b03571d36bcf00480245f9bd538001e09dff827f5077c06`，完整 `LzmaDec.c` + `DarwinBoot.c` 回读 PASS）。
+- **配套隔离内核**：[ipados27-nativemali-diag.macho](file:///Users/imagination/Documents/Unixnu/local-artifacts/ipados27-bringup/m2d-root/gpu-native-mali/kdriver/ipados27-nativemali-diag.macho)（`96,075,776 B`，SHA-256 `298e7632757772ddff145b52a10aa7eaf542ec08069532f6bfd30bb72f0d681e`，声明式固化于 [build_nativemali_kernel.py](file:///Users/imagination/Documents/Unixnu/local-artifacts/ipados27-bringup/m2d-root/gpu-native-mali/kdriver/build_nativemali_kernel.py)）。
+- **配套 Metal 插件 & 机内本地安装守护进程**：
+  - [NativeAdrenoMetal](file:///Users/imagination/Documents/Unixnu/local-artifacts/ipados27-bringup/m2d-root/gpu-native-mali/bundle-out/NativeAdrenoMetal.bundle/NativeAdrenoMetal)（`14,908,880 B`，SHA-256 `9e7ef072f1cd95e55c7a904d2612b59ab2303490aa18d2c4d60b361b4dde21d7`，`CDHash = f594f344f6d3a5d9b8c6db88b5e21d90c560403c`，`air-to-valhall-v11` / 缓存 `v10`，`0` 弱符号，`0` `x30` PAC 错）。
+  - [tb375fc-ipa-install](file:///Users/imagination/Documents/Unixnu/local-artifacts/ipados27-bringup/m2d-root/ipa-installer/tb375fc-ipa-install)（`145,088 B`，SHA-256 `3f0cb3cd3caa23eb1e9bb196685ddf13af435c2ffc8ee60b30547a995590f191`，`CDHash = 25fa1d2dedd8cd8b330e81534fdd37a3d3ebcfab`，4K 签名，常驻监听 `127.0.0.1:8766`）。
+  - [UniShelf.ipa](file:///Users/imagination/Documents/Unixnu/unishelf-ipa-hub/ios-app/build/UniShelf.ipa)（`v1.1.0` Build `2`，`698,861 B`，SHA-256 `9e448d5d8ad494b9b4df74d972c1f284898bcf71675c61cacfd98dee00c7deca`，`CDHash = 9580445227e3f99ae3e7965d1821cd290c230632`，已于 `v20at` 首启自动升级安装至平板）。
+- **实机验证日志**：[live-cdc-nativemali-120hz-v20at.log](file:///Users/imagination/Documents/Unixnu/local-artifacts/ipados27-bringup/m2d-root/gpu-native-mali/live-cdc-nativemali-120hz-v20at.log)（`18,325` 行，**11.4 分钟**，`val=10452/0 xfers=10452 retires=10452 to=0`，`IPI_SGI=0`，`0` panic、`0` GPU/CS/MMU 故障、`0` 超时，Wi-Fi `rx=53,748 (err=0) tx=29,947 (drop=0)`，收尾 `amps=4(pd=1) run=0 cur=0 vol=0`）。
+- **Run 33h 回退基线与 `pack_m2d.py` 100% 完好**：`pack_m2d.py`（SHA-256 `095737f38aa4e8d0ee000cb68e5110eee96812d17115b4210da4c6cbefbc3a95` 未变）。
+
+### 二、`v20as → v20at` 核心成果与诚实实测验收
+1. **Safari / CoreImage 视频 `fmt=540` 粉绿偏色彻底根治（[NativeMaliMetalV2.mm](file:///Users/imagination/Documents/Unixnu/local-artifacts/ipados27-bringup/m2d-root/gpu-native-mali/objc/NativeMaliMetalV2.mm)）**：
+   - 在 `v20as` 实机截图 [snap_v20as_dy1.png](file:///Users/imagination/.gemini/antigravity/brain/1590ad46-cf9e-4330-91bc-f610553e277a/snap_v20as_dy1.png) 发现抖音雪景偏品红/黑衣偏墨绿。反汇编 iPadOS 27 `CoreImage` / `Metal.framework` 结合像素反算证实：Apple 私有格式 `MTLPixelFormatYCBCR8_420_2P (500)` 由硬件完成 YCbCr→RGB，而 **`MTLPixelFormatRGB8_420_2P (540..548)` 与 `BGRG422 (241)` 相同，不经硬件矩阵、直接输出原始 `(R=Cr, G=Y, B=Cb, A=1.0)`**，由 `CoreImage` `_ci_gbra`（`s.gbra -> (Y, Cb, Cr, 1)`）自行应用精确色域矩阵。此前误对 `540..548` 也执行 YCbCr→RGB 导致二次色域变换。
+   - **修复与实机复测**：为 `540..548` 新增零乘法 ARM64 NEON 2 行共享 UV `CrYCb8` 直出通路（`_ycbcrRawCrYCb`，同步覆盖 `IOSurfaceGetSeed()` 刷新）。实机触发 `fmt=540 -> CrYCb8`（`1280x720` / `848x480` / `1024x576`）与 `fmt=500 -> RGBA8`，[snap_v20at_dy_play1.png](file:///Users/imagination/.gemini/antigravity/brain/1590ad46-cf9e-4330-91bc-f610553e277a/snap_v20at_dy_play1.png)、[snap_v20at_dy_after_tab.png](file:///Users/imagination/.gemini/antigravity/brain/1590ad46-cf9e-4330-91bc-f610553e277a/snap_v20at_dy_after_tab.png) 与同场景 [snap_v20at_tabgrid.png](file:///Users/imagination/.gemini/antigravity/brain/1590ad46-cf9e-4330-91bc-f610553e277a/snap_v20at_tabgrid.png)（`00:46/26:10` 白桦林雪景 + 蓝冲锋衣 + 毛领）**100% 还原自然真彩**，`s=1` 720p `hit=240 miss=0 avgDec=6.07 ms avgDet=0.35 ms`。
+2. **息屏待机功耗与唤醒优化（[build_nativemali_kernel.py](file:///Users/imagination/Documents/Unixnu/local-artifacts/ipados27-bringup/m2d-root/gpu-native-mali/kdriver/build_nativemali_kernel.py)）**：
+   - **默认双 DSI 真休眠 (`dsi-sleep=1` 默认开启)**：息屏时在不断电、保留 NT36532 触控 SRAM 前提下停 VDO + 发 MIPI DCS `0x28/0x10`（`ENTER(standby) stopUs=(341,0) cmdOk=0x3`）；唤醒即发 `0x11/0x29` 瞬回 `120 Hz`（`EXIT(standby-wake) -> 120Hz slpOk=0x3 hzOk=0xf per=8379353ns(~119Hz)`，随后 `dt=8370..8386 us`，触控首次滑屏即解 [snap_v20at_wake_home.png](file:///Users/imagination/.gemini/antigravity/brain/1590ad46-cf9e-4330-91bc-f610553e277a/snap_v20at_wake_home.png)）。
+   - **实机 `@@TB375FC_PWR:LOG@@` 功耗实测（`t=492..582s` 连续 90 秒纯息屏）**：亮屏待机净充电 `+1,170..+1,181 mA (+4.85..+4.90 W)` → 息屏默认待机净充电 **`+1,958..+1,961 mA (+8.20..+8.21 W)`**，整机功耗**实降 `-3.35 W`（`-3,357 mW`）**，电池温度回落 `30.56°C → 30.50°C`；`ArmCpu` WFI 唤醒率由活跃 `26,044/s` / 亮屏空闲 `5,128/s` 降至息屏 `1,642/s`。
+   - **四功放自动关断 + 触控迁小核 + `@0x36` 双背光 IC 完整寄存器测绘**：空闲自动 `amps=4(pd=1) run=0`、播放自动 `pd=0`、停播自动回到 `pd=1`；`Tb375fcTouch` worker 迁移至 E-core `CPU 2`；`i2c13-bl@0x36` 与 `i2c3-bl@0x36` 双双 32/32 字节 ACK，测得完全一致的有效控制寄存器 `regs[0x10..0x1F] = 1f 75 73 6f 00 00 00 00 | 07 db f6 00 00 00 00 00`（与原厂 `tianma_unprepare` 吻合）。
+   - **诚实记录 GPUEB `ACTIVE_SLEEP` 剩余微瑕**：`v20at` 已成功触发 `mali-gpueb ACTIVE_SLEEP 1->0 (rc=0 ret=95)` 与 `0->1 (rc=0 ret=96)` 且全程零总线异常，但因 `externalMethod` 当前对所有非 `DEBUG_LOG` selector（含无 MMIO 需求的元数据/缓存清扫调用）均调用 `gpuebEnsureAwake("ext")`，导致息屏期间存在 ~2 Hz 的 `1->0 / 0->1` 乒乓；下版仅需区分需硬件 MMIO 的 selector 即可让 GPUEB 持续保持深度 `SLEEP-26M`。
+3. **机内免电脑本地 `.ipa` 安装链路打通（`UniShelf v1.1.0` + `127.0.0.1:8766`）**：
+   - `tb375fc-ipa-install`（`v20at`）`t=47.3s` 就绪监听 `127.0.0.1:8766`；`t=56.4s` 等到 `en0` 获取 IPv4 后自动从 Mac 端拉取并经 `IXAppInstallCoordinator (Developer)` 完成 `UniShelf v1.1.0` 升级（`InstallComplete 100%`）。
+   - 实机截图 [snap_v20at_unishelf_dl.png](file:///Users/imagination/.gemini/antigravity/brain/1590ad46-cf9e-4330-91bc-f610553e277a/snap_v20at_unishelf_dl.png) 与 [snap_v20at_unishelf_set.png](file:///Users/imagination/.gemini/antigravity/brain/1590ad46-cf9e-4330-91bc-f610553e277a/snap_v20at_unishelf_set.png) 确认：**🟢 本地安装守护进程 `[在线] [v20at]`**（`http://127.0.0.1:8766/install`）与 **「导入 .ipa」** 主入口已就位，后续将已脱壳 `.ipa` 放入平板“文件”App 即可在 UniShelf 内一键本地导入安装（无需连接电脑）。
+4. **Dec 12 上游选择性合入**：合入 `UniXNU/NativeMetal#73`（`air.abs_diff.{s,u}`、4 个 quadgroup sysval、空内联汇编 `__asm__("")`、`MD_OLD_NODE`、旧版 `MTLB <= v2.2`、`NMV2RwSeenIdentity` + `outAliasConflict` 影子回退、大 RT IOSurface `kIOMapWriteCombineCache`；宿主机 `30/30` AIR + `180/180` QuartzCore + `44/44` Rust 全 PASS）、`UniXNU/UniXNU#366`（`locationd` `OS_ACTIVITY_MODE=off` 防 AB-BA 死锁）、`UniXNU/GopFramebuffer#15`（息屏/唤醒回调语义对齐）。
+
+### 三、`v20at` 实机已定位待修问题记录（2026-12-13 实机复现 + 24A446 DSC 指令级根因定案，留作 `v20au` 直接修复）
+1. **「文件」App（`Files`）点击「我的 iPad」立即闪退（已 100% 锁定单点内核根因）**：
+   - **实机现象与日志**（[live-cdc-files-crash-diag2.log](file:///Users/imagination/Documents/Unixnu/local-artifacts/ipados27-bringup/m2d-root/gpu-native-mali/live-cdc-files-crash-diag2.log) / [live-cdc-files-crash-diag3.log](file:///Users/imagination/Documents/Unixnu/local-artifacts/ipados27-bringup/m2d-root/gpu-native-mali/live-cdc-files-crash-diag3.log)）：启动「文件」可正常进入「最近项目」（伴随告警 `Sandbox: no application group container found for group "group.com.apple.DocumentManager"` 与 `"group.com.apple.FileProvider.LocalStorage"`），但点击侧边栏「我的 iPad」瞬间 `Files[1262]` 触发 `USER_ABORT: exc=0x1 code0=0x1 far=0x10 esr=0x92000005 pc=0x211fc63dc ins=0xa9415ef9`（扣除 DSC 偏移 `0x2654000` 后为 `DesktopServicesPriv + 0x2e3dc` = `TNode::GetNodeFromPath + 692`，与早期 `DockFolderViewService` `cnt=117` 崩溃栈完全相同）。
+   - **指令级根因（内核 `f_fsid` 脑裂）**：
+     - `DesktopServicesPriv` 调用链：`+[FILocalStorageNode sharedNodeWithDomain:]` → `LocalStorageURL()`（已拿到有效 `file://` URL）→ `TNode::GetNodeFromPath` (`0x20f972128`) → `TGlobalNodes::BootNode()` (`0x20f947f80`) 返回 `NULL` → 第 0 轮循环执行 `ldp x25, x23, [x23, #16]`（`x23=0`）空指针崩于 `far=0x10`。
+     - `TGlobalNodes::BootNode()` 在 `dispatch_once` 中调用 `TFSVolumeInfo::AddVolume(file:///)` → `CoreServicesInternal` `prepareValuesForBitmap` (`0x18ff7fd24..0x18ff7fd44`) 对 `/` 调用 `getattrlist("/", ATTR_CMN_FSID | ATTR_CMN_DEVID)` 拿到上层 union 根 `disk4s1 (SystemCryptex)` 的 **`FSID_CRYPTEX`**，随后把 `FSID_CRYPTEX` 传入 `MountInfoPrepare` (`0x18ff80364`) 去扫描 `_getmntinfo_r_np()` (`getfsstat64`)。
+     - **真凶**：`build_m2d_kernel.py:2153-2169`（`native-union-statfs-fsid.patch`）修改了 `vfs_syscalls.c:3831-3836` (`vfs_get_statfs64`)，把 union-on-rootfs 挂载的 `sfs->f_fsid` 改写为下层 `FSID_OS`，导致 `getfsstat64()` 返回的挂载表中 `FSID_CRYPTEX` 彻底消失；但 **`vfs_attrlist.c` 未同步修改**，`getattrlist("/")` 仍返回 `FSID_CRYPTEX`！`MountInfoPrepare` 查表必然失败，`BootNode()` 永久缓存 `NULL`！
+   - **`v20au` 修复路线**：在 `vfs_attrlist.c`（`ATTR_CMN_FSID` / `ATTR_CMN_DEVID`）同步对 union-on-rootfs 根挂载返回一致的 `f_fsid`（并排查 `group.com.apple.DocumentManager` / `group.com.apple.FileProvider.LocalStorage` 容器与 `com.apple.filesystems.fskitd` 禁用项），即可同时根治 `Files` 与 `DockFolderViewService` 两处崩溃。
+2. **UniShelf `v1.1.0` 点击「导入 .ipa」无反应（已定位根因与 4 路修复方案）**：
+   - **实机现象**：Downloads 页紫色的「导入 .ipa」主按钮与右上角导入图标点击后，均触发了真实触摸与 Mali 动画帧渲染，但屏幕零变化、无报错弹窗、无新进程拉起。
+   - **24A446 DSC 反汇编根因**：`SwiftUI.FileImportExportBridge` → `UIDocumentPickerViewController` → `UIDocumentBrowserViewController` 调用 `+[DOCRemoteViewController serviceExtension]` 请求系统扩展 `com.apple.DocumentManagerUICore.Service`（`/System/Library/PrivateFrameworks/DocumentManagerUICore.framework/PlugIns/com.apple.DocumentManager.Service.appex`，要求同样的两个缺失 App Group：`group.com.apple.DocumentManager`、`group.com.apple.FileProvider.LocalStorage`）。当扩展拉起失败时，`UIDocumentBrowserViewController` 先通过 `_beginDelayingPresentation:3.0` 延迟弹窗显示，随后在 `remoteViewControllerDidTerminateViewServiceWithError:` 重试 3 次，第 4 次检测到 `isPickerUI == YES` 后**静默关闭自身**，且 **SwiftUI `.fileImporter` 的 `onCompletion: .failure(err)` 永远不会被调用**，表现为“点完毫无反应”。
+   - **`v20au` / UniShelf `v1.1.1` 修复路线**：(a) 系统侧同上修复 `BootNode` `f_fsid` + `DocumentManager` App Group / 扩展拉起；(b) UniShelf 侧改为 UIKit 直呈 `UIDocumentPickerViewController` + 失败显式诊断弹窗，同时新增 **3 条不依赖「文件」App 的导入通路**：① 直接输入 `.ipa` HTTP(S) URL 下载安装；② 内置局域网 Wi-Fi 网页上传（电脑/手机浏览器直接拖入 `.ipa` 传进平板）；③ `127.0.0.1:8766` 增加 `/scan` 扫描本机 `Downloads`/`Documents` 目录一键安装。
+
+---
+
+## 0.0a 前序版本：`120hz-v20ar`（2026-12-09 20:45 — 44.6 分钟 / `48,115` 帧真机验收）
 
 ### 一、最新验收镜像（纯 NativeMetal-on-Mali-G615 `120hz-v20ar`；平板当前已切回原厂 Android，可按顶部命令一键切回）
 - **当前 `vendor_boot_a` 镜像**：[vendor_boot_a-ipados27-nativemali-120hz-v20ar.img](file:///Users/imagination/Documents/Unixnu/local-artifacts/ipados27-bringup/m2d-root/gpu-native-mali/vendor_boot_a-ipados27-nativemali-120hz-v20ar.img)（`67,108,864 B`，SHA-256 `e4d5ec439d25246815ce2cde5fb1f187ea5c1d69bcdb73879bd6221826905cb3`，完整 `LzmaDec.c` + `DarwinBoot.c` 回读 PASS）。

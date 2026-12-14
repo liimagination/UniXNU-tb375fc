@@ -388,7 +388,7 @@ static void buttonsWorkerThread(void *, wait_result_t) {
             IOSleep(80);
             (void)tb375fc_buttons_hid_send_mask(prev_mask);
         }
-        IOSleep((btn_disp_off && prev_mask == 0u && cand_mask == 0u) ? 30u : gButtonsPollMs);
+        IOSleep((btn_disp_off && prev_mask == 0u && cand_mask == 0u) ? 60u : gButtonsPollMs);
 
         if (tree_ticks < (120000u / gButtonsPollMs)) {
             if ((tree_ticks % tree_check_interval) == 0u) {

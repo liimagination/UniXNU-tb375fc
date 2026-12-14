@@ -939,7 +939,18 @@ static bool gMtkDsiSaved = false;
 static uint32_t gMtkDsiCurHz = 144u;
 extern "C" int sysctl_thread_bind_cpuid(int cpuid);
 extern "C" int cpu_number(void);
+extern "C" volatile uint32_t native_legacy_panel_off = 0u;
 static volatile uint64_t gMtkDsiPeriodNs = 0ULL;
+static IOLock *gMtkDsiOpLock = nullptr;
+static IOLock *gMtkStandbyLock = nullptr;
+static bool gMtkStandbyInit = false;
+static uint32_t gMtkBootTargetHz = 120u;
+static uint32_t gMtkDispOff60HzEn = 1u;
+static volatile uint32_t gMtkDsiSleepMode = 0u;
+static volatile uint32_t gMtkDsiInSleep = 0u;
+static volatile uint32_t gMtkStandbyWantOff = 0u;
+static volatile uint32_t gMtkStandbySeq = 0u;
+static void mtkDsiExitSleep(const char *why);
 static volatile uint64_t gMtkLastSofAbs = 0ULL;
 static volatile uint64_t gMtkLastSofCont = 0ULL;
 static volatile uint32_t gMtkVsyncLockLogs = 0u;
@@ -1285,6 +1296,9 @@ static void mtkVblankFlipLoop(void *, wait_result_t) {
         if (gMtkZcOn) {
             mtkDrawFpsHud(req.slot, req.stride);
         }
+        if (__atomic_load_n(&gMtkDsiInSleep, __ATOMIC_ACQUIRE) != 0u) {
+            mtkDsiExitSleep("flip-pipe1");
+        }
         const uint32_t vbUs = mtkWaitVblank();
         if (gMtkWaitMode == 1u && gMtkSofReady && gMtkOvl0) {
             mtkClearIntsta(&gMtkOvl0[0x008 / 4], 0x1u);
@@ -1503,10 +1517,137 @@ static bool mtkDsiSendVmCmdDual(uint8_t dataId, uint8_t p0, uint8_t p1) {
     return ok;
 }
 
+static void mtkApplyDsiTimingsAndPanelHz(uint32_t targetHz, uint8_t cmdDataId, uint32_t *outCmdOk) {
+    uint32_t hsa0, hbp0, hfp0, vfp0, hsa1, hbp1, hfp1, vfp1;
+    if (targetHz == 144u) {
+        hsa0 = gMtkDsiBootHsa0; hbp0 = gMtkDsiBootHbp0; hfp0 = gMtkDsiBootHfp0; vfp0 = gMtkDsiBootVfp0;
+        hsa1 = gMtkDsiBootHsa1; hbp1 = gMtkDsiBootHbp1; hfp1 = gMtkDsiBootHfp1; vfp1 = gMtkDsiBootVfp1;
+    } else {
+        const bool isSyncPulse = ((gMtkDsiBootMode0 & 3u) == 1u);
+        const uint32_t newHsa = isSyncPulse ? 20u : 28u;
+        const uint32_t newHbp = isSyncPulse ? 256u : 284u;
+        const uint32_t newHfp = 260u;
+        const uint32_t newVfp = (targetHz == 60u) ? 2076u : 26u;
+        hsa0 = newHsa; hbp0 = newHbp; hfp0 = (gMtkDsiBootHfp0 & ~0x7FFFu) | (newHfp & 0x7FFFu); vfp0 = newVfp;
+        hsa1 = newHsa; hbp1 = newHbp; hfp1 = (gMtkDsiBootHfp1 & ~0x7FFFu) | (newHfp & 0x7FFFu); vfp1 = newVfp;
+    }
+    gMtkDsi0[0x050 / 4] = hsa0; gMtkDsi1[0x050 / 4] = hsa1;
+    gMtkDsi0[0x054 / 4] = hbp0; gMtkDsi1[0x054 / 4] = hbp1;
+    gMtkDsi0[0x058 / 4] = hfp0; gMtkDsi1[0x058 / 4] = hfp1;
+    gMtkDsi0[0x028 / 4] = vfp0; gMtkDsi1[0x028 / 4] = vfp1;
+    __asm__ volatile("dsb sy" ::: "memory");
+    const uint8_t b2 = (targetHz == 144u) ? 0x80u : 0x91u;
+    const uint8_t b3 = (targetHz == 144u) ? 0x00u : 0x40u;
+    uint32_t cmdOk = 0u;
+    if (mtkDsiSendCmdDual(cmdDataId, 0xFFu, 0x10u)) cmdOk |= 1u;
+    if (mtkDsiSendCmdDual(cmdDataId, 0xFBu, 0x01u)) cmdOk |= 2u;
+    if (mtkDsiSendCmdDual(cmdDataId, 0xB2u, b2))    cmdOk |= 4u;
+    if (mtkDsiSendCmdDual(cmdDataId, 0xB3u, b3))    cmdOk |= 8u;
+    if (outCmdOk) *outCmdOk = cmdOk;
+}
+static void mtkDsiStartVdoRegs(void) {
+    gMtkDsi0[0x000 / 4] = 0u;
+    gMtkDsi1[0x000 / 4] = 0u;
+    gMtkDsi0[0x014 / 4] = gMtkDsiBootMode0;
+    gMtkDsi1[0x014 / 4] = gMtkDsiBootMode1;
+    gMtkDsi1[0x010 / 4] = gMtkDsiBootCon1;
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (gMtkDmutx0) gMtkDmutx0[0x020 / 4] = 1u;
+    if (gMtkOmutx0) gMtkOmutx0[0x020 / 4] = 1u;
+    if (gMtkDmutx1) gMtkDmutx1[0x020 / 4] = 1u;
+    if (gMtkOmutx1) gMtkOmutx1[0x020 / 4] = 1u;
+    __asm__ volatile("dsb sy" ::: "memory");
+    gMtkDsi0[0x000 / 4] = 0u;
+    __asm__ volatile("dsb sy" ::: "memory");
+    gMtkDsi0[0x000 / 4] = 1u;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+static void mtkDsiExitSleepLocked(const char *why, uint32_t targetHz) {
+    if (!__atomic_load_n(&gMtkDsiInSleep, __ATOMIC_ACQUIRE)) return;
+    if (!gMtkZcOn || !gMtkDsi0 || !gMtkDsi1 || !gMtkDsiSaved) {
+        __atomic_store_n(&gMtkDsiInSleep, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    uint32_t slpOk = 0u, hzOk = 0u;
+    if (mtkDsiSendCmdDual(0x05u, 0x11u, 0x00u)) slpOk |= 1u;
+    IOSleep(120);
+    if (mtkDsiSendCmdDual(0x05u, 0x29u, 0x00u)) slpOk |= 2u;
+    IOSleep(20);
+    mtkApplyDsiTimingsAndPanelHz(targetHz, 0x15u, &hzOk);
+    mtkDsiStartVdoRegs();
+    __atomic_store_n(&gMtkDsiInSleep, 0u, __ATOMIC_RELEASE);
+    IOSleep(25);
+    const uint64_t perNs = mtkMeasureRefreshNs(12u);
+    const uint32_t perUs = perNs ? (uint32_t)((perNs + 500ULL) / 1000ULL) : 0u;
+    if (perNs >= 4000000ULL && perNs <= 40000000ULL) {
+        gMtkDsiCurHz = (1000000u + perUs / 2u) / perUs;
+        __atomic_store_n(&gMtkDsiPeriodNs, perNs, __ATOMIC_RELEASE);
+        mtkPeriodEstReset();
+    }
+    IOLog("NativeLegacyDisplay: [dsi-sleep] EXIT(%s) -> %uHz slpOk=0x%x hzOk=0x%x per=%lluns(~%uHz)\n",
+          why ? why : "?", targetHz, slpOk, hzOk, (unsigned long long)perNs, gMtkDsiCurHz);
+}
+static void mtkDsiExitSleep(const char *why) {
+    if (!__atomic_load_n(&gMtkDsiInSleep, __ATOMIC_ACQUIRE)) return;
+    if (gMtkDsiOpLock) IOLockLock(gMtkDsiOpLock);
+    mtkDsiExitSleepLocked(why, gMtkBootTargetHz);
+    if (gMtkDsiOpLock) IOLockUnlock(gMtkDsiOpLock);
+}
+static void mtkDsiEnterSleep(const char *why) {
+    if (!gMtkZcOn || !gMtkDsi0 || !gMtkDsi1 || !gMtkDsiSaved) return;
+    if (gMtkDsiOpLock) IOLockLock(gMtkDsiOpLock);
+    if (__atomic_load_n(&gMtkDsiInSleep, __ATOMIC_ACQUIRE) != 0u) {
+        if (gMtkDsiOpLock) IOLockUnlock(gMtkDsiOpLock);
+        return;
+    }
+    bool lockedFlip = false;
+    if (gMtkFlipLock) {
+        uint64_t tWait = mach_continuous_time();
+        IOLockLock(gMtkFlipLock);
+        while (gMtkFlipBusy && tbTicksToUs(mach_continuous_time() - tWait) < 25000ULL) {
+            IOLockUnlock(gMtkFlipLock);
+            delay_for_interval(200u, 1000u);
+            IOLockLock(gMtkFlipLock);
+        }
+        gMtkFlipBusy = true;
+        IOLockUnlock(gMtkFlipLock);
+        lockedFlip = true;
+    }
+    (void)mtkWaitVblank();
+    gMtkDsi0[0x014 / 4] = 0u;
+    gMtkDsi1[0x014 / 4] = 0u;
+    gMtkDsi0[0x000 / 4] = 0u;
+    gMtkDsi1[0x000 / 4] = 0u;
+    __asm__ volatile("dsb sy" ::: "memory");
+    const uint32_t stopUs0 = mtkDsiPollIdle(gMtkDsi0, 50000u);
+    const uint32_t stopUs1 = mtkDsiPollIdle(gMtkDsi1, 50000u);
+    /* Send MIPI DCS 0x28 (Display Off) + 0x10 (Sleep In) — keep reset/bias/vddio HIGH! */
+    uint32_t slpOk = 0u;
+    if (mtkDsiSendCmdDual(0x05u, 0x28u, 0x00u)) slpOk |= 1u;
+    IOSleep(20);
+    if (mtkDsiSendCmdDual(0x05u, 0x10u, 0x00u)) slpOk |= 2u;
+    IOSleep(120);
+    __atomic_store_n(&gMtkDsiInSleep, 1u, __ATOMIC_RELEASE);
+    if (lockedFlip) {
+        IOLockLock(gMtkFlipLock);
+        gMtkFlipBusy = false;
+        IOLockWakeup(gMtkFlipLock, (void *)&gMtkFlipBusy, false);
+        IOLockUnlock(gMtkFlipLock);
+    }
+    IOLog("NativeLegacyDisplay: [dsi-sleep] ENTER(%s) stopUs=(%u,%u) cmdOk=0x%x (CMD mode halted, rails kept HIGH)\n",
+          why ? why : "?", stopUs0, stopUs1, slpOk);
+    if (gMtkDsiOpLock) IOLockUnlock(gMtkDsiOpLock);
+}
 static void mtkSwitchDsiRefresh(uint32_t targetHz, uint8_t cmdDataId) {
     if (!gMtkZcOn || !gMtkDsi0 || !gMtkDsi1 || !gMtkDsiSaved) {
         IOLog("NativeLegacyDisplay: MT6897 DSI switch skipped (zc=%u dsi=%p/%p saved=%u)\n",
               gMtkZcOn ? 1u : 0u, (const void *)gMtkDsi0, (const void *)gMtkDsi1, gMtkDsiSaved ? 1u : 0u);
+        return;
+    }
+    if (gMtkDsiOpLock) IOLockLock(gMtkDsiOpLock);
+    if (__atomic_load_n(&gMtkDsiInSleep, __ATOMIC_ACQUIRE) != 0u) {
+        mtkDsiExitSleepLocked("switch-hz", targetHz);
+        if (gMtkDsiOpLock) IOLockUnlock(gMtkDsiOpLock);
         return;
     }
     const uint32_t perBefore = mtkMeasureRefreshUs();
@@ -1595,6 +1736,70 @@ static void mtkSwitchDsiRefresh(uint32_t targetHz, uint8_t cmdDataId) {
           perBefore, perBefore ? (1000000u / perBefore) : 0u,
           (unsigned long long)perAfterNs, perAfter, perAfter ? (1000000u / perAfter) : 0u);
     mtkDumpDsiRegs("after");
+    if (gMtkDsiOpLock) IOLockUnlock(gMtkDsiOpLock);
+}
+static void mtkStandbyWorker(void *, wait_result_t) {
+    uint32_t seenSeq = 0u;
+    for (;;) {
+        IOLockLock(gMtkStandbyLock);
+        while (seenSeq == __atomic_load_n(&gMtkStandbySeq, __ATOMIC_ACQUIRE)) {
+            IOLockSleep(gMtkStandbyLock, (void *)&gMtkStandbySeq, THREAD_UNINT);
+        }
+        seenSeq = __atomic_load_n(&gMtkStandbySeq, __ATOMIC_ACQUIRE);
+        const bool wantOff = (__atomic_load_n(&gMtkStandbyWantOff, __ATOMIC_ACQUIRE) != 0u);
+        IOLockUnlock(gMtkStandbyLock);
+        if (!gMtkZcOn || !gMtkDsiSaved) continue;
+        if (wantOff) {
+            /* Wait 300ms for final lock fade-out frames to complete at 120Hz before downclocking/sleeping */
+            for (uint32_t w = 0u; w < 15u; ++w) {
+                if (__atomic_load_n(&gMtkStandbyWantOff, __ATOMIC_ACQUIRE) == 0u) break;
+                IOSleep(20);
+            }
+            if (__atomic_load_n(&gMtkStandbyWantOff, __ATOMIC_ACQUIRE) == 0u) continue;
+            const bool useDsiSleep = (__atomic_load_n(&gMtkDsiSleepMode, __ATOMIC_ACQUIRE) != 0u);
+            if (useDsiSleep) {
+                mtkDsiEnterSleep("standby");
+            } else {
+                if (__atomic_load_n(&gMtkDsiInSleep, __ATOMIC_ACQUIRE) != 0u) {
+                    if (gMtkDsiOpLock) IOLockLock(gMtkDsiOpLock);
+                    mtkDsiExitSleepLocked("sleep-mode-off", gMtkDispOff60HzEn ? 60u : gMtkBootTargetHz);
+                    if (gMtkDsiOpLock) IOLockUnlock(gMtkDsiOpLock);
+                } else if (gMtkDispOff60HzEn && gMtkDsiCurHz > 65u) {
+                    mtkSwitchDsiRefresh(60u, 0x15u);
+                }
+            }
+        } else {
+            if (__atomic_load_n(&gMtkDsiInSleep, __ATOMIC_ACQUIRE) != 0u) {
+                mtkDsiExitSleep("standby-wake");
+            } else if (gMtkDsiCurHz < (gMtkBootTargetHz - 5u) || gMtkDsiCurHz > (gMtkBootTargetHz + 5u)) {
+                mtkSwitchDsiRefresh(gMtkBootTargetHz, 0x15u);
+            }
+        }
+    }
+}
+extern "C" void tb375fc_display_standby_notify(bool off);
+extern "C" void tb375fc_display_standby_notify(bool off) {
+    __atomic_store_n(&native_legacy_panel_off, off ? 1u : 0u, __ATOMIC_RELEASE);
+    if (!gMtkStandbyLock) return;
+    IOLockLock(gMtkStandbyLock);
+    __atomic_store_n(&gMtkStandbyWantOff, off ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&gMtkStandbySeq, 1u, __ATOMIC_ACQ_REL);
+    IOLockWakeup(gMtkStandbyLock, (void *)&gMtkStandbySeq, false);
+    IOLockUnlock(gMtkStandbyLock);
+}
+extern "C" void tb375fc_dsi_set_sleep_mode(uint32_t on);
+extern "C" void tb375fc_dsi_set_sleep_mode(uint32_t on) {
+    const uint32_t en = (on != 0u) ? 1u : 0u;
+    __atomic_store_n(&gMtkDsiSleepMode, en, __ATOMIC_RELEASE);
+    IOLog("NativeLegacyDisplay: [dsi-sleep] mode -> %u (panel_off=%u in_sleep=%u curHz=%u)\n",
+          en, (unsigned)__atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE),
+          (unsigned)__atomic_load_n(&gMtkDsiInSleep, __ATOMIC_ACQUIRE), gMtkDsiCurHz);
+    if (gMtkStandbyLock && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u) {
+        IOLockLock(gMtkStandbyLock);
+        __atomic_add_fetch(&gMtkStandbySeq, 1u, __ATOMIC_ACQ_REL);
+        IOLockWakeup(gMtkStandbyLock, (void *)&gMtkStandbySeq, false);
+        IOLockUnlock(gMtkStandbyLock);
+    }
 }
 
 extern "C" void tb375fc_dsi_control(uint32_t cmd);
@@ -1733,6 +1938,21 @@ static bool mtkStartDirect(IOMemoryMap *bootMapping) {
         return false;
     }
     if (!gMtkZcLock) gMtkZcLock = IOLockAlloc();
+    if (!gMtkDsiOpLock) gMtkDsiOpLock = IOLockAlloc();
+    if (!gMtkStandbyLock) gMtkStandbyLock = IOLockAlloc();
+    unsigned off60Arg = 1u;
+    PE_parse_boot_argn("disp-off-60hz", &off60Arg, sizeof(off60Arg));
+    gMtkDispOff60HzEn = (off60Arg != 0u) ? 1u : 0u;
+    unsigned dsiSlpArg = 1u;
+    PE_parse_boot_argn("dsi-sleep", &dsiSlpArg, sizeof(dsiSlpArg));
+    __atomic_store_n(&gMtkDsiSleepMode, (dsiSlpArg != 0u) ? 1u : 0u, __ATOMIC_RELEASE);
+    if (!gMtkStandbyInit && gMtkStandbyLock) {
+        gMtkStandbyInit = true;
+        thread_t sth = nullptr;
+        if (kernel_thread_start(mtkStandbyWorker, nullptr, &sth) == KERN_SUCCESS && sth) {
+            thread_deallocate(sth);
+        }
+    }
     mtkProbeVblankSource();
     gMtkZcOn = true;
     gMtkDirectBoot = true;
@@ -1743,6 +1963,9 @@ static bool mtkStartDirect(IOMemoryMap *bootMapping) {
      * pass dsi-144hz=1 to keep 144Hz or toggle live via @@TB375FC_DSI:2/6/4@@). */
     unsigned dsi144 = 0u;
     PE_parse_boot_argn("dsi-144hz", &dsi144, sizeof(dsi144));
+    gMtkBootTargetHz = (dsi144 != 0u) ? 144u : 120u;
+    IOLog("NativeLegacyDisplay: [standby] disp-off-60hz=%u dsi-sleep=%u bootTargetHz=%u\n",
+          gMtkDispOff60HzEn, (unsigned)gMtkDsiSleepMode, gMtkBootTargetHz);
     if (dsi144 == 0u && gMtkDsiSaved) {
         mtkSwitchDsiRefresh(120u, 0x15u);
     }
@@ -2290,6 +2513,9 @@ public:
                      *  3. Wait for FME_SOF (~50-150us later) proving OVL latched slot_N and
                      *     previous slot_{N-1} is 100% off-screen BEFORE retiring to WindowServer! */
                     mtkDrawFpsHud(job.zcSlot, (uint32_t)job.srcStride);
+                    if (__atomic_load_n(&gMtkDsiInSleep, __ATOMIC_ACQUIRE) != 0u) {
+                        mtkDsiExitSleep("flip-pipe0");
+                    }
                     const uint32_t vbUs = mtkWaitVblank();
                     if (gMtkWaitMode == 1u && gMtkSofReady && gMtkOvl0) {
                         mtkClearIntsta(&gMtkOvl0[0x008 / 4], 0x1u);
@@ -2475,6 +2701,7 @@ public:
         native_legacy_pm_observed(4,status,ordinal);
         IOLog("NativeLegacyDisplay: setPowerState(%lu) done rc=0x%x\n", ordinal, status);
         if(status==kIOReturnSuccess){
+            __atomic_store_n(&native_legacy_panel_off, (ordinal == 0) ? 1u : 0u, __ATOMIC_RELEASE);
             if(ordinal==1){
                 gBlitPrevMode = -1;
                 armVsync();

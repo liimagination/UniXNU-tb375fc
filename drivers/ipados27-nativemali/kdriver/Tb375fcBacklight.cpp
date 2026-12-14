@@ -51,7 +51,24 @@ extern "C" {
 volatile uint32_t gTb375fcDisplayOff = 0u;
 void tb375fc_mali_note_ui_activity(void);
 void tb375fc_mali_note_display_power(bool on) __attribute__((weak));
+void tb375fc_display_standby_notify(bool off) __attribute__((weak));
 }
+static uint32_t gBlI2cOffEn = 0u;
+static uint32_t gBlI2cRegArg = 0xFFu;
+static uint32_t gBlI2cMaskArg = 0x00u;
+static IOLock *gBlI2cLock = nullptr;
+struct BlI2cBusState {
+    const char *tag;
+    IOMemoryMap *map;
+    volatile uint8_t *va;
+    bool probedOk;
+    uint8_t regs[32];
+    uint8_t ctrlReg;
+    uint8_t ctrlMask;
+    uint8_t savedVal;
+    bool isOff;
+};
+static BlI2cBusState gBlI2cBus[2] = {};
 
 static inline uint64_t blNowNs(void) {
     uint64_t t = 0, ns = 0;
@@ -121,7 +138,31 @@ static int mtkI2cReadReg(volatile uint8_t *base, uint8_t slave7, uint8_t reg, ui
     return -2;
 }
 
-static void probeI2cBacklightBus(const char *tag, uint64_t phys) {
+static int mtkI2cWriteReg(volatile uint8_t *base, uint8_t slave7, uint8_t reg, uint8_t val) {
+    if (!base) return -3;
+    i2cWr16(base, 0x08u, 0u);
+    i2cWr16(base, 0x0Cu, 0x01FFu);
+    i2cWr16(base, 0x38u, 0x0001u);
+    i2cWr16(base, 0x10u, 0x0028u); // ACKERR_DET | CLK_EXT_EN
+    i2cWr16(base, 0x94u, (uint16_t)(slave7 << 1));
+    i2cWr16(base, 0x14u, 2u);
+    i2cWr16(base, 0x44u, 0u);
+    i2cWr16(base, 0x18u, 1u);
+    i2cWr8(base, 0x00u, reg);
+    i2cWr8(base, 0x00u, val);
+    i2cWr16(base, 0x24u, 0x0001u);
+    for (int i = 0; i < 400; ++i) {
+        uint16_t st = i2cRd16(base, 0x0Cu);
+        if (st & 0x000Fu) {
+            i2cWr16(base, 0x0Cu, 0x01FFu);
+            return (st & 0x000Eu) ? -1 : 0;
+        }
+        IODelay(10);
+    }
+    i2cWr16(base, 0x0Cu, 0x01FFu);
+    return -2;
+}
+static void probeI2cBacklightBus(const char *tag, uint64_t phys, int slotIdx = -1) {
     IODeviceMemory *mem = IODeviceMemory::withRange(phys, 0x1000ULL);
     IOMemoryMap *map = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
     OSSafeReleaseNULL(mem);
@@ -130,9 +171,9 @@ static void probeI2cBacklightBus(const char *tag, uint64_t phys) {
         return;
     }
     volatile uint8_t *va = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
-    uint8_t regs[16] = {};
+    uint8_t regs[32] = {};
     int ok = 0, firstRc = 0;
-    for (uint8_t r = 0; r < 16u; ++r) {
+    for (uint8_t r = 0; r < 32u; ++r) {
         int rc = mtkI2cReadReg(va, kBlI2cSlave, r, &regs[r]);
         if (rc == 0) {
             ok++;
@@ -146,10 +187,59 @@ static void probeI2cBacklightBus(const char *tag, uint64_t phys) {
               tag, kBlI2cSlave, ok,
               regs[0], regs[1], regs[2], regs[3], regs[4], regs[5], regs[6], regs[7],
               regs[8], regs[9], regs[10], regs[11], regs[12], regs[13], regs[14], regs[15]);
+        IOLog("Tb375fcBacklight: %s@0x%02x regs[16..31]=%02x %02x %02x %02x %02x %02x %02x %02x | %02x %02x %02x %02x %02x %02x %02x %02x\n",
+              tag, kBlI2cSlave,
+              regs[16], regs[17], regs[18], regs[19], regs[20], regs[21], regs[22], regs[23],
+              regs[24], regs[25], regs[26], regs[27], regs[28], regs[29], regs[30], regs[31]);
+        if (gBlI2cOffEn != 0u && slotIdx >= 0 && slotIdx < 2 && ok >= 4) {
+            BlI2cBusState &bs = gBlI2cBus[slotIdx];
+            bs.tag = tag;
+            bs.map = map;
+            bs.va  = va;
+            memcpy(bs.regs, regs, sizeof(regs));
+            if (gBlI2cRegArg < 32u && gBlI2cMaskArg != 0u) {
+                bs.ctrlReg  = (uint8_t)gBlI2cRegArg;
+                bs.ctrlMask = (uint8_t)gBlI2cMaskArg;
+            } else if ((regs[0] == 0x18u || regs[0] == 0x19u) && (regs[2] & 0x01u)) {
+                bs.ctrlReg = 0x02u; bs.ctrlMask = 0x01u; /* KTD3136/KTD3137 enable bit */
+            } else if ((regs[0x01u] & 0x01u) && regs[0x00u] == 0x00u) {
+                bs.ctrlReg = 0x01u; bs.ctrlMask = 0x01u;
+            } else {
+                bs.ctrlReg = 0xFFu; bs.ctrlMask = 0x00u;
+            }
+            if (bs.ctrlReg < 32u && bs.ctrlMask != 0u) {
+                bs.savedVal = regs[bs.ctrlReg];
+                bs.probedOk = true;
+                IOLog("Tb375fcBacklight: [bl-i2c-off] armed %s reg=0x%02x mask=0x%02x saved=0x%02x\n",
+                      tag, bs.ctrlReg, bs.ctrlMask, bs.savedVal);
+                return; /* keep map retained for opt-in bl-i2c-off=1 */
+            }
+        }
     } else {
         IOLog("Tb375fcBacklight: %s@0x%02x probe rc=%d (no ack/timeout)\n", tag, kBlI2cSlave, firstRc);
     }
     map->release();
+}
+static void blI2cSetPower(bool on) {
+    if (gBlI2cOffEn == 0u || !gBlI2cLock) return;
+    IOLockLock(gBlI2cLock);
+    for (int i = 0; i < 2; ++i) {
+        BlI2cBusState &bs = gBlI2cBus[i];
+        if (!bs.probedOk || !bs.va) continue;
+        if (!on && !bs.isOff) {
+            uint8_t offVal = (uint8_t)(bs.savedVal & ~bs.ctrlMask);
+            int rc = mtkI2cWriteReg(bs.va, kBlI2cSlave, bs.ctrlReg, offVal);
+            bs.isOff = true;
+            IOLog("Tb375fcBacklight: [bl-i2c-off] %s reg[0x%02x] 0x%02x->0x%02x rc=%d\n",
+                  bs.tag, bs.ctrlReg, bs.savedVal, offVal, rc);
+        } else if (on && bs.isOff) {
+            int rc = mtkI2cWriteReg(bs.va, kBlI2cSlave, bs.ctrlReg, bs.savedVal);
+            bs.isOff = false;
+            IOLog("Tb375fcBacklight: [bl-i2c-off] %s reg[0x%02x] restore 0x%02x rc=%d\n",
+                  bs.tag, bs.ctrlReg, bs.savedVal, rc);
+        }
+    }
+    IOLockUnlock(gBlI2cLock);
 }
 
 static bool initPwmHw(uint32_t *outInitialDuty) {
@@ -226,8 +316,11 @@ static void writePwmDuty(uint32_t duty) {
     uint32_t wasOff = __atomic_exchange_n(&gTb375fcDisplayOff, (duty == 0u) ? 1u : 0u, __ATOMIC_ACQ_REL);
     if (duty > 0u) gLastNonZeroDuty = duty;
     if (gPwmLock) IOLockUnlock(gPwmLock);
-    if (wasOff != ((duty == 0u) ? 1u : 0u) && tb375fc_mali_note_display_power) {
-        tb375fc_mali_note_display_power(duty != 0u);
+    if (wasOff != ((duty == 0u) ? 1u : 0u)) {
+        const bool nowOff = (duty == 0u);
+        if (gBlI2cOffEn != 0u) blI2cSetPower(!nowOff);
+        if (tb375fc_mali_note_display_power) tb375fc_mali_note_display_power(!nowOff);
+        if (tb375fc_display_standby_notify) tb375fc_display_standby_notify(nowOff);
     }
 }
 } // namespace
@@ -343,6 +436,12 @@ public:
                 fdata->release();
             }
         }
+        if (!gBlI2cLock) gBlI2cLock = IOLockAlloc();
+        PE_parse_boot_argn("bl-i2c-off", &gBlI2cOffEn, sizeof(gBlI2cOffEn));
+        PE_parse_boot_argn("bl-i2c-reg", &gBlI2cRegArg, sizeof(gBlI2cRegArg));
+        PE_parse_boot_argn("bl-i2c-mask", &gBlI2cMaskArg, sizeof(gBlI2cMaskArg));
+        probeI2cBacklightBus("i2c13-bl", kI2c13BlPhys, 0);
+        probeI2cBacklightBus("i2c3-bl",  kI2c3BlPhys,  1);
         publishCalibration();
         publishParameters(initialDuty);
         registerService();

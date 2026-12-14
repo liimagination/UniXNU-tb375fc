@@ -1,0 +1,11 @@
+{
+  "kernel_path": "/Users/imagination/Documents/Unixnu/local-artifacts/ipados27-bringup/m2d-root/ipados27-m2d-diag.macho",
+  "kernel_bytes": 96043008,
+  "kernel_sha256": "6a019376f97dd8b9052f54ea2ecdf4efca651026037090a3c2bc7788bb6be41f",
+  "os_volume_uuid": "2F8E6EED-68D5-4261-B8A3-12571BAA2DD4",
+  "systemos_volume_uuid": "F914C62A-AD00-47C6-8281-5746291C339A",
+  "data_volume_uuid": "C5001B62-FD1E-4672-A17A-A2C9D8A9126F",
+  "missing_count": 2,
+  "stubbed_count": 19,
+  "exceeded": 0
+}

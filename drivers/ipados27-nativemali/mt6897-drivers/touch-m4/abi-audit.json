@@ -1,0 +1,82 @@
+{
+  "component": "Tb375fcTouch + Tb375fcStylus + Tb375fcButtons (M4/M7/Run33 iPadOS 27.0.1 24A446)",
+  "superclass": "IOHIDDevice (com.apple.iokit.IOHIDFamily)",
+  "hid_profiles": [
+    "Tb375fcTouchHid: 10-finger Multi-Touch Digitizer Touch Screen (0x0D/0x04), 61-byte parallel report",
+    "Tb375fcStylusHid: NT36532 Active Stylus / Pen Digitizer (0x0D/0x02->0x20), 13-byte report (18400x29440 + 4096 pressure + tilt + hover + buttons)",
+    "Tb375fcButtonsHid: Built-In Consumer Control Hardware Buttons (0x0C/0x01), 2-byte report (Power/Vol+/Vol-)"
+  ],
+  "embedded_firmware": {
+    "source": "/Users/imagination/Documents/Unixnu/local-artifacts/macos27-firstboot/ram-expansion/desktop/novatek_ts_fw_tm.bin",
+    "bytes": 245760,
+    "sha256": "acf4d43969e2b02b51f5a724e0b51211110fe17e62566c9249b7cd23da9a5ea1"
+  },
+  "vtable_slots": 207,
+  "instance_size": 208,
+  "touch_owned_slots": [
+    0,
+    1,
+    7,
+    14,
+    21,
+    168,
+    169,
+    171,
+    172,
+    173,
+    174,
+    175,
+    176,
+    178,
+    179,
+    180
+  ],
+  "stylus_owned_slots": [
+    0,
+    1,
+    7,
+    14,
+    21,
+    168,
+    169,
+    171,
+    172,
+    173,
+    174,
+    175,
+    176,
+    178,
+    179,
+    180
+  ],
+  "buttons_owned_slots": [
+    0,
+    1,
+    7,
+    14,
+    21,
+    168,
+    169,
+    171,
+    172,
+    173,
+    174,
+    175,
+    176,
+    178,
+    179,
+    180
+  ],
+  "opaque_pac_aligned": 27,
+  "slot16_repaired": false,
+  "bti_stubs_count": 57,
+  "parent_vtable_emitted": true,
+  "deferred_init_symbols": [
+    "__GLOBAL__sub_I_Tb375fcTouchHid.cpp",
+    "__GLOBAL__sub_I_Tb375fcStylusHid.cpp",
+    "__GLOBAL__sub_I_Tb375fcButtonsHid.cpp"
+  ],
+  "archive_path": "/Users/imagination/Documents/Unixnu/local-artifacts/ipados27-bringup/m2d-root/touch-m4/libTb375fcTouch.m4.a",
+  "archive_bytes": 1445616,
+  "archive_sha256": "fc830efd24d4301493e490e59112d8b417da7140eaa1f1e7dc89d48f6311c91a"
+}

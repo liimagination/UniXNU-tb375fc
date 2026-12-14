@@ -496,6 +496,10 @@ struct MaliHwState {
     IOLock *lock;      /* Protects AS0 arena & global doorbell 0 */
     IOLock *schedLock; /* Protects hw slots[1..6], AS2..7, CSG1..6 (ALWAYS acquired BEFORE client->fLock) */
     IOLock *wsLock;    /* Dedicated lightweight lock for pinned Slot 0 (WindowServer) so non-WS evictions NEVER stall WS/display */
+    IOLock *gpuebLock; /* Leaf lock serializing GPUEB mailbox IPIs & ACTIVE_SLEEP 1<->0 */
+    volatile uint32_t gpuebSleeping;
+    volatile uint32_t maliMmioUsers;
+    uint32_t gpuebSleepEn;
     bool    ready;
     bool    aceLiteActive;
     MappedPage gpuebGpr, gpuebMbox, mfgRpc, gpuebDram, maliReg;
@@ -587,6 +591,68 @@ struct MaliHwState {
 
 extern "C" volatile uint32_t gTb375fcDisplayOff __attribute__((weak));
 static MaliHwState gMali = {};
+static void gpuebEnsureAwake(const char *why) {
+    if (__atomic_load_n(&gMali.gpuebSleeping, __ATOMIC_SEQ_CST) == 0u) return;
+    if (!gMali.gpuebLock || !gMali.gpuebGpr.va || !gMali.gpuebMbox.va || !gMali.gpuebIpiMagic) return;
+    IOLockLock(gMali.gpuebLock);
+    if (__atomic_load_n(&gMali.gpuebSleeping, __ATOMIC_ACQUIRE) != 0u) {
+        uintptr_t mboxVa = gMali.gpuebGpr.va + MBOX0_BASE_OFF;
+        GfIpiMsg tx = {}, rx = {};
+        tx.magic = gMali.gpuebIpiMagic;
+        tx.cmd   = CMD_ACTIVE_SLEEP_CONTROL;
+        tx.u.power_state = 1u;
+        int rc = gpuebSendGfIpi(mboxVa, gMali.gpuebMbox.va, tx, &rx);
+        __atomic_store_n(&gMali.gpuebSleeping, 0u, __ATOMIC_RELEASE);
+        IOLog("Tb375fcMali: [mali-gpueb] ACTIVE_SLEEP 0->1 (rc=%d ret=%d why=%s)\n",
+              rc, rx.u.return_value, why ? why : "?");
+    }
+    IOLockUnlock(gMali.gpuebLock);
+}
+struct MaliMmioGuard {
+    explicit MaliMmioGuard(const char *why) {
+        __atomic_add_fetch(&gMali.maliMmioUsers, 1u, __ATOMIC_SEQ_CST);
+        gpuebEnsureAwake(why);
+    }
+    ~MaliMmioGuard() {
+        __atomic_sub_fetch(&gMali.maliMmioUsers, 1u, __ATOMIC_RELEASE);
+    }
+};
+static void gpuebTryEnterSleep(void) {
+    if (!gMali.gpuebSleepEn || !gMali.gpuebLock || !gMali.gpuebGpr.va ||
+        !gMali.gpuebMbox.va || !gMali.gpuebIpiMagic || !gMali.maliReg.va) return;
+    if (__atomic_load_n(&gMali.gpuebSleeping, __ATOMIC_ACQUIRE) != 0u) return;
+    IOLockLock(gMali.gpuebLock);
+    if (__atomic_load_n(&gMali.gpuebSleeping, __ATOMIC_ACQUIRE) == 0u) {
+        __atomic_store_n(&gMali.gpuebSleeping, 1u, __ATOMIC_SEQ_CST);
+        const bool stillOff = (&gTb375fcDisplayOff != nullptr &&
+                               __atomic_load_n(&gTb375fcDisplayOff, __ATOMIC_ACQUIRE) != 0u);
+        const uint32_t users = __atomic_load_n(&gMali.maliMmioUsers, __ATOMIC_SEQ_CST);
+        const uint32_t nwsW  = __atomic_load_n(&gMali.nonWsFenceWaiters, __ATOMIC_ACQUIRE);
+        const uint32_t gpuSt = rd32(gMali.maliReg.va, GPU_STATUS);
+        const uint32_t shRdy = rd32(gMali.maliReg.va, 0x0140u);
+        uint64_t slpT = 0, slpNs = 0;
+        clock_get_uptime(&slpT);
+        absolutetime_to_nanoseconds(slpT, &slpNs);
+        const uint64_t lastSub = __atomic_load_n(&gMali.lastSubmitNs, __ATOMIC_ACQUIRE);
+        if (!stillOff || users != 0u || nwsW != 0u || shRdy != 0u ||
+            (lastSub != 0ULL && slpNs < lastSub + 1000000000ULL)) {
+            __atomic_store_n(&gMali.gpuebSleeping, 0u, __ATOMIC_RELEASE);
+        } else {
+            uintptr_t mboxVa = gMali.gpuebGpr.va + MBOX0_BASE_OFF;
+            GfIpiMsg tx = {}, rx = {};
+            tx.magic = gMali.gpuebIpiMagic;
+            tx.cmd   = CMD_ACTIVE_SLEEP_CONTROL;
+            tx.u.power_state = 0u;
+            int rc = gpuebSendGfIpi(mboxVa, gMali.gpuebMbox.va, tx, &rx);
+            if (rc != 0 || rx.u.return_value < 0) {
+                __atomic_store_n(&gMali.gpuebSleeping, 0u, __ATOMIC_RELEASE);
+            }
+            IOLog("Tb375fcMali: [mali-gpueb] ACTIVE_SLEEP 1->0 (rc=%d ret=%d gpu_st=0x%x sh=0x%x)\n",
+                  rc, rx.u.return_value, gpuSt, shRdy);
+        }
+    }
+    IOLockUnlock(gMali.gpuebLock);
+}
 static inline void applyDramDvfs(uint32_t tier) {
     if (!gMali.dvfsrcReady || !gMali.dvfsrcMap.va) return;
     if (tier > 3u) tier = 3u;
@@ -2716,6 +2782,7 @@ IOReturn Tb375fcMaliUserClient::clientClose(void) {
 }
 
 void Tb375fcMaliUserClient::free(void) {
+    MaliMmioGuard mmioGuard("uc-free");
     tb375fc_vdec_close_owner(this);
     /* CRITICAL: Evict and terminate any resident hardware CSG/AS slots owned by this client
      * BEFORE releasing ring buffers, page tables, or BOs! */
@@ -2841,6 +2908,14 @@ IOReturn Tb375fcMaliUserClient::externalMethod(uint32_t selector, IOExternalMeth
         }
     }
 
+    if (selector != MALI_SEL_DEBUG_LOG && selector < MALI_SEL_VDEC_QUERY) {
+        __atomic_add_fetch(&gMali.maliMmioUsers, 1u, __ATOMIC_SEQ_CST);
+        gpuebEnsureAwake("ext");
+    }
+    struct ExtMmioRelease {
+        bool armed;
+        ~ExtMmioRelease() { if (armed) __atomic_sub_fetch(&gMali.maliMmioUsers, 1u, __ATOMIC_RELEASE); }
+    } extMmioRel{ selector != MALI_SEL_DEBUG_LOG && selector < MALI_SEL_VDEC_QUERY };
     switch (selector) {
     case MALI_SEL_DEBUG_LOG: {
         if (!args->structureInput || args->structureInputSize < sizeof(Tb375fcMaliDebugLogIn))
@@ -4170,6 +4245,13 @@ static void maliDriverWorker(void *, wait_result_t) {
     gMali.lock      = IOLockAlloc();
     gMali.schedLock = IOLockAlloc();
     gMali.wsLock    = IOLockAlloc();
+    gMali.gpuebLock = IOLockAlloc();
+    {
+        uint32_t slpArg = 1u;
+        PE_parse_boot_argn("mali-gpueb-sleep", &slpArg, sizeof(slpArg));
+        gMali.gpuebSleepEn = (slpArg != 0u) ? 1u : 0u;
+        IOLog("Tb375fcMali: [mali-gpueb] mali-gpueb-sleep=%u\n", gMali.gpuebSleepEn);
+    }
     if (initMaliHardware()) {
         Tb375fcMali *svc = new Tb375fcMali;
         if (svc && svc->init()) {
@@ -4185,13 +4267,23 @@ static void maliDriverWorker(void *, wait_result_t) {
          *   Tier 0 (IDLE):  quiet -> GPU 265MHz@0.60V + CPU 900/900/900MHz */
         auto commitGpuOpp = [&](uint32_t tier) {
             if (!gMali.gpuebGpr.va || !gMali.gpuebMbox.va || !gMali.gpuebIpiMagic) return;
+            if (gMali.gpuebLock) IOLockLock(gMali.gpuebLock);
             uintptr_t mboxVa = gMali.gpuebGpr.va + MBOX0_BASE_OFF;
             GfIpiMsg tx = {}, rx = {};
             if (tier > 0u) {
+                const bool wasSlp = (__atomic_load_n(&gMali.gpuebSleeping, __ATOMIC_ACQUIRE) != 0u);
                 tx.magic = gMali.gpuebIpiMagic;
                 tx.cmd   = CMD_ACTIVE_SLEEP_CONTROL;
                 tx.u.power_state = 1u;
-                (void)gpuebSendGfIpi(mboxVa, gMali.gpuebMbox.va, tx, &rx);
+                int arc = gpuebSendGfIpi(mboxVa, gMali.gpuebMbox.va, tx, &rx);
+                if (wasSlp) {
+                    __atomic_store_n(&gMali.gpuebSleeping, 0u, __ATOMIC_RELEASE);
+                    IOLog("Tb375fcMali: [mali-gpueb] ACTIVE_SLEEP 0->1 (rc=%d ret=%d why=commit)\n", arc, rx.u.return_value);
+                }
+            } else if (__atomic_load_n(&gMali.gpuebSleeping, __ATOMIC_ACQUIRE) != 0u) {
+                __atomic_store_n(&gMali.gpuTier, 0u, __ATOMIC_RELEASE);
+                if (gMali.gpuebLock) IOLockUnlock(gMali.gpuebLock);
+                return;
             }
             uint32_t gIdx = (tier >= 3u) ? gMali.turboGpuIdx : ((tier == 2u) ? gMali.bestGpuIdx : ((tier == 1u) ? gMali.medGpuIdx : gMali.idleGpuIdx));
             uint32_t sIdx = (tier >= 3u) ? gMali.turboStackIdx : ((tier == 2u) ? gMali.bestStackIdx : ((tier == 1u) ? gMali.medStackIdx : gMali.idleStackIdx));
@@ -4210,21 +4302,40 @@ static void maliDriverWorker(void *, wait_result_t) {
                 (void)gpuebSendGfIpi(mboxVa, gMali.gpuebMbox.va, tx, &rx);
             }
             __atomic_store_n(&gMali.gpuTier, tier, __ATOMIC_RELEASE);
+            if (gMali.gpuebLock) IOLockUnlock(gMali.gpuebLock);
         };
         uint64_t prevCyc = readGpuCycles();
         uint64_t prevLogNs = 0;
         { uint64_t t0 = 0; clock_get_uptime(&t0); absolutetime_to_nanoseconds(t0, &prevLogNs); }
         uint32_t tick = 0, logSeq = 0;
+        uint64_t dispOffSinceNs = 0ULL;
         for (;;) {
+            const bool dispOffPre = (&gTb375fcDisplayOff != nullptr && __atomic_load_n(&gTb375fcDisplayOff, __ATOMIC_ACQUIRE) != 0u);
+            const bool deepWait = dispOffPre &&
+                (__atomic_load_n(&gMali.cpuTier, __ATOMIC_RELAXED) == 3u) &&
+                (__atomic_load_n(&gMali.gpuTier, __ATOMIC_RELAXED) == 0u) &&
+                (!gMali.gpuebSleepEn || __atomic_load_n(&gMali.gpuebSleeping, __ATOMIC_ACQUIRE) != 0u);
+            if (deepWait) {
+                assert_wait_timeout(reinterpret_cast<event_t>(&gMali.dvfsWakeEv),
+                                    THREAD_UNINT, 500u, kMillisecondScale);
+                thread_block(THREAD_CONTINUE_NULL);
+            } else {
+                assert_wait_timeout_with_leeway(reinterpret_cast<event_t>(&gMali.dvfsWakeEv),
+                                                THREAD_UNINT, TIMEOUT_URGENCY_SYS_CRITICAL,
+                                                dispOffPre ? 50000u : 10000u, 0, kMicrosecondScale);
+                thread_block(THREAD_CONTINUE_NULL);
+            }
             const bool dispOff = (&gTb375fcDisplayOff != nullptr && __atomic_load_n(&gTb375fcDisplayOff, __ATOMIC_ACQUIRE) != 0u);
-            assert_wait_timeout_with_leeway(reinterpret_cast<event_t>(&gMali.dvfsWakeEv),
-                                            THREAD_UNINT, TIMEOUT_URGENCY_SYS_CRITICAL,
-                                            dispOff ? 50000u : 10000u, 0, kMicrosecondScale);
-            thread_block(THREAD_CONTINUE_NULL);
-            tick += dispOff ? 5u : 1u;
+            tick += deepWait ? 50u : (dispOff ? 5u : 1u);
             uint64_t nowT = 0, nowNs = 0;
             clock_get_uptime(&nowT);
             absolutetime_to_nanoseconds(nowT, &nowNs);
+            if (dispOff) {
+                if (dispOffSinceNs == 0ULL) dispOffSinceNs = nowNs;
+            } else {
+                dispOffSinceNs = 0ULL;
+                gpuebEnsureAwake("worker-disp-on");
+            }
             uint64_t subNs       = __atomic_load_n(&gMali.lastSubmitNs, __ATOMIC_RELAXED);
             uint64_t prevSubNs   = __atomic_load_n(&gMali.prevSubmitNs, __ATOMIC_RELAXED);
             uint32_t fastStreak  = __atomic_load_n(&gMali.fastSubStreak, __ATOMIC_RELAXED);
@@ -4400,10 +4511,21 @@ static void maliDriverWorker(void *, wait_result_t) {
                     IOLog("Tb375fcMali: [mali-wdog] ACTIVE FLOOR DROP RECOVERED gf %u->%u\n", gfChk, gfNew);
                 }
             }
-            const bool dueLog = ((tick <= 12000u && (tick % 500u) < (dispOff ? 5u : 1u)) || ((tick % 1000u) < (dispOff ? 5u : 1u)));
+            if (dispOff && gMali.gpuebSleepEn &&
+                __atomic_load_n(&gMali.gpuebSleeping, __ATOMIC_ACQUIRE) == 0u &&
+                __atomic_load_n(&gMali.cpuTier, __ATOMIC_ACQUIRE) == 3u &&
+                __atomic_load_n(&gMali.gpuTier, __ATOMIC_ACQUIRE) == 0u &&
+                dispOffSinceNs != 0ULL && nowNs >= dispOffSinceNs + 500000000ULL &&
+                (subNs == 0ULL || nowNs >= subNs + 500000000ULL)) {
+                gpuebTryEnterSleep();
+            }
+            const uint64_t logPeriodNs = dispOff ? 30000000000ULL
+                                                 : ((tick <= 12000u) ? 5000000000ULL : 10000000000ULL);
+            const bool dueLog = (nowNs >= prevLogNs + logPeriodNs);
             if (dueLog) {
                 ++logSeq;
-                uint64_t curCyc = readGpuCycles();
+                const bool gSlp = (__atomic_load_n(&gMali.gpuebSleeping, __ATOMIC_ACQUIRE) != 0u);
+                uint64_t curCyc = gSlp ? prevCyc : readGpuCycles();
                 uint64_t dCyc = (curCyc >= prevCyc) ? (curCyc - prevCyc) : 0ULL;
                 uint64_t dtUs = (nowNs > prevLogNs) ? ((nowNs - prevLogNs) / 1000ULL) : 1ULL;
                 prevCyc = curCyc;
@@ -4426,13 +4548,13 @@ static void maliDriverWorker(void *, wait_result_t) {
                     for (int d = 0; d < 3; ++d) creq[d] = rd32(gMali.csramMap.va + domOff[d], 0x88u);
                 }
                 uint32_t avgMhz = dtUs ? static_cast<uint32_t>(dCyc / dtUs) : 0u;
-                const char *tstr = (wantTier == 3u) ? "SLEEP" : ((wantGpuTier >= 3u) ? "TURBO" : ((wantTier >= 2u) ? "BURST" : ((wantTier == 1u) ? "MED" : "IDLE")));
+                const char *tstr = (wantTier == 3u) ? (gSlp ? "SLEEP-26M" : "SLEEP") : ((wantGpuTier >= 3u) ? "TURBO" : ((wantTier >= 2u) ? "BURST" : ((wantTier == 1u) ? "MED" : "IDLE")));
                 uint32_t tl0 = gMali.csramMap.va ? rd32(gMali.csramMap.va, 0xc00u + 0x1208u) : 0u;
                 uint32_t tl1 = gMali.csramMap.va ? rd32(gMali.csramMap.va, 0xc00u + 0x120cu) : 0u;
                 uint32_t tl2 = gMali.csramMap.va ? rd32(gMali.csramMap.va, 0xc00u + 0x1210u) : 0u;
                 IOLog("Tb375fcMali: [mali-hw #%u %s] gf=%u sf=%u gv=%u avgMHz=%u sh=0x%x | dram=%u cpu=%u/%u/%u/%u req=%u/%u/%u tlim=%u/%u/%u tc=%u dvfs=%u/%u\n",
                       logSeq, tstr, gf, sf, gv, avgMhz,
-                      gMali.maliReg.va ? rd32(gMali.maliReg.va, 0x0140u) : 0u,
+                      (!gSlp && gMali.maliReg.va) ? rd32(gMali.maliReg.va, 0x0140u) : 0u,
                       dramMbps, cmhz[0], cmhz[1], cmhz[2], cmhz[3],
                       creq[0]/1000u, creq[1]/1000u, creq[2]/1000u,
                       tl0, tl1, tl2, __atomic_load_n(&gMali.cpuThermalCool, __ATOMIC_RELAXED),
@@ -4518,6 +4640,7 @@ extern "C" uint32_t tb375fc_mali_wait_ws_seq(uint64_t wantSeq, uint32_t max_us) 
         owner->release();
         return 0u;
     }
+    MaliMmioGuard wsMmioGuard("ws-sync");
 
     auto allDone = [&]() -> bool {
         if (__atomic_load_n(&owner->fGroups[grpIdx].completed_seq, __ATOMIC_ACQUIRE) >= targetSeq) {
@@ -4697,10 +4820,10 @@ extern "C" void tb375fc_mali_note_vdec_activity(void) {
 extern "C" void tb375fc_mali_note_display_power(bool on);
 extern "C" void tb375fc_mali_note_display_power(bool on) {
     if (on) {
+        gpuebEnsureAwake("disp-pwr-on");
         tb375fc_mali_note_ui_activity();
     }
-    /* Run 33d: on screen-off, let maliDriverWorker transition CPU/GPU/DRAM asynchronously
-     * within <=10ms via gTb375fcDisplayOff (avoiding synchronous MMIO inside Backlight lock path). */
+    thread_wakeup(reinterpret_cast<event_t>(&gMali.dvfsWakeEv));
 }
 extern "C" void tb375fc_mali_start_worker(void);
 extern "C" void tb375fc_mali_start_worker(void) {

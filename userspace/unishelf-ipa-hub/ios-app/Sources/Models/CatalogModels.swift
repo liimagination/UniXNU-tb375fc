@@ -272,6 +272,8 @@ struct LocalPackageRecord: Codable, Identifiable, Hashable, Sendable {
     var iconURL: String
     var remoteManifestURL: String
     var isDemo: Bool
+    var sourceLabel: String? = nil
+    var minOSVersion: String? = nil
 }
 
 struct ActiveDownload: Identifiable, Sendable {

@@ -352,8 +352,8 @@ static void touchWorkerBody(void) {
         int32_t imp = 60;
         (void)thread_policy_set(current_thread(), 3u, &imp, 1u);
         int c0 = cpu_number();
-        int brc = sysctl_thread_bind_cpuid(4);
-        IOLog("Tb375fcTouch: [pcore] worker cpu %d->4(now=%d) rc=%d\n", c0, cpu_number(), brc);
+        int brc = sysctl_thread_bind_cpuid(2);
+        IOLog("Tb375fcTouch: [ecore] worker cpu %d->2(now=%d) rc=%d\n", c0, cpu_number(), brc);
     }
     IOLog("Tb375fcTouch: worker started stage=%u rot=%u manual_cs=%u clk26m=%u\n",
           gTouchStage, gTouchRot, (unsigned)gSpi.manual_cs, (unsigned)gSpi.use_26m_parent);
@@ -729,8 +729,8 @@ static void touchWorkerBody(void) {
         bool active = (active_mask != 0u) || stylus_in_range;
         bool active_watchdog = active && (loop_ms >= last_spi_ms) && ((loop_ms - last_spi_ms) >= 24u);
         /* Periodic idle ESD/health poll (2s screen ON, 15s screen OFF to maximize deep sleep residency!). */
-        const uint64_t esd_interval_ms = disp_off ? 15000u : 2000u;
-        bool idle_esd_poll = !active && (loop_ms >= last_spi_ms) && ((loop_ms - last_spi_ms) >= esd_interval_ms);
+        const uint64_t esd_interval_ms = 2000u;
+        bool idle_esd_poll = !disp_off && !active && (loop_ms >= last_spi_ms) && ((loop_ms - last_spi_ms) >= esd_interval_ms);
         bool should_read = eint_latched || irq || (irq != last_irq) || active_watchdog || idle_esd_poll;
         if (should_read) {
             last_spi_ms = loop_ms;
@@ -978,7 +978,7 @@ static void touchWorkerBody(void) {
         if (active_mask != 0u || stylus_in_range || irq) {
             touchSleepCriticalUs(1000u); /* v20al: exact 1.0ms non-coalesced active touch */
         } else if (disp_off) {
-            IOSleep(50u);
+            IOSleep(150u); /* v20as: relax screen-off poll 50ms -> 150ms */
         } else {
             touchSleepCriticalUs(2500u); /* v20al: 2.5ms non-coalesced idle (vs 7-10ms coalesced IOSleep(6)) */
         }

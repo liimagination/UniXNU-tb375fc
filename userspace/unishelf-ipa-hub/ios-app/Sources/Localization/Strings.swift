@@ -159,6 +159,17 @@ struct L10n {
     }
     var downloadsStorageUsed: String { t("已占用本地空间", "Local Vault Storage") }
     var downloadsClearAll: String { t("清空包库", "Clear Vault") }
+    var downloadsImportIPA: String { t("导入 .ipa", "Import .ipa") }
+    var downloadsImportingIPA: String { t("正在导入并解析 .ipa…", "Importing & Parsing .ipa…") }
+    var downloadsImportPromptTitle: String { t("已导入 .ipa 安装包", "IPA Package Imported") }
+    var downloadsInstallNow: String { t("立即安装", "Install Now") }
+    var downloadsLater: String { t("稍后", "Later") }
+    var downloadsLocalImportBadge: String { t("本地导入", "Local Import") }
+    var daemonSectionTitle: String { t("本地安装守护进程", "Local Installer Daemon") }
+    var daemonOnline: String { t("在线", "Online") }
+    var daemonOffline: String { t("未连接", "Offline") }
+    var daemonBusy: String { t("忙碌", "Busy") }
+    var daemonChecking: String { t("检测中…", "Checking…") }
 
     // MARK: - Sources
     var sourcesTitle: String { t("软件源管理", "Sources") }
